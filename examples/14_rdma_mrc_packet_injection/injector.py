@@ -1,9 +1,10 @@
 import socket, struct, sys, time, random, json
 
-FPGA_IP = "192.168.40.40" 			# c0a80102, change it according to your setup
+FPGA_IP = "10.253.74.68" 			# c0a80102, change it according to your setup
 PEER_QPN = 0x100         			# qp->remote.qpn set in the -p block, the FPGA sends its replies to this QPN 
+UDP_PORT = 4795
 									# only useful to check that Coyote sent to the correct QPN
-OUTPUT_NET_DEV = b"enp134s0f0"	# change it according to your setup
+OUTPUT_NET_DEV = b"data1"	# change it according to your setup
 NUM_OF_PACKETS = 5					# for now we only send write only 0xca
 STATE_FILE = "fpga_state.json"
 TIMEOUT = None 						# a number or None, use None for replays of the integration test
@@ -65,7 +66,7 @@ def create_rdma_write_packet(psn, msn, addr, data, rqmsn=None, imm=None):
 def create_udp_socket():
 	s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 	s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, OUTPUT_NET_DEV)
-	s.bind(("", 4791))
+	s.bind(("", UDP_PORT))
 	if TIMEOUT is not None:
 		s.settimeout(TIMEOUT)
 	else:
@@ -83,7 +84,7 @@ def send_packets(my_socket):
 	if TIMEOUT is not None:
 		for k, packet in enumerate(sending_packets):
 			p = int.from_bytes(packet[9:12], "big")
-			my_socket.sendto(packet, (FPGA_IP, 4791))
+			my_socket.sendto(packet, (FPGA_IP, UDP_PORT))
 			pending.append(p)
 			print("%9.3f ms  sent psn %s (%s)" % ((time.monotonic() - t0) * 1000, hex(p), packet_kind[k]))
 			real_received_packet.append([])
@@ -107,7 +108,7 @@ def send_packets(my_socket):
 				if k == 0 or group_end[k - 1]:
 					real_received_packet.append([])
 				p = int.from_bytes(sending_packets[k][9:12], "big")
-				my_socket.sendto(sending_packets[k], (FPGA_IP, 4791))
+				my_socket.sendto(sending_packets[k], (FPGA_IP, UDP_PORT))
 				last = time.monotonic()
 				pending.append(p)
 				log.append("%9.3f ms  sent psn %s (%s)" % ((last - t0) * 1000, hex(p), packet_kind[k]))

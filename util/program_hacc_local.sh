@@ -37,7 +37,7 @@ fi
 
 #  Arguments: bistream path, driver path and device ID (optional)
 if [ "$1" == "-h" ]; then
-  echo "Usage: $0 <bitstream_path_within_base> <driver_path_within_base> <device> [ip_address]" >&2
+  echo "Usage: $0 <bitstream_path_within_base> <driver_path_within_base> <device> [ip_address] [mac_address] [udp_port]" >&2
   exit 0
 fi
 
@@ -58,6 +58,15 @@ if [ -n "$4" ]; then
   IP_HEX=$($CLI_PATH/common/address_to_hex IP $4)
 fi
 MAC_HEX=$($CLI_PATH/common/address_to_hex MAC $MAC_ADDRESS)
+if [ -n "$5" ]; then
+  # Accept both 00:0a:35:02:9d:e5 and 000A35029DE5
+  MAC_HEX=$(echo "$5" | tr -d ':-' | tr 'a-f' 'A-F')
+fi
+DRIVER_PARAMS="ip_addr=$IP_HEX,mac_addr=$MAC_HEX"
+if [ -n "$6" ]; then
+  UDP_PORT=$6
+  DRIVER_PARAMS="$DRIVER_PARAMS,udp_port=$UDP_PORT"
+fi
 
 
 # First, remove any drivers from before
@@ -83,7 +92,8 @@ fi
 echo "** Inserting the driver from $DRIVER_PATH"
 echo "** FPGA IP_ADDRESS: $IP_HEX"
 echo "** FPGA MAC_ADDRESS: $MAC_HEX"
-echo "y" | $CLI_PATH/hdev program driver -i $DRIVER_PATH -p ip_addr=$IP_HEX,mac_addr=$MAC_HEX
+echo "** FPGA UDP_PORT: ${UDP_PORT:-driver default}"
+echo "y" | $CLI_PATH/hdev program driver -i $DRIVER_PATH -p $DRIVER_PARAMS
 if [ $? -ne 0 ]; then
   echo "Error: Failed to insert Coyote driver."
   exit 1
