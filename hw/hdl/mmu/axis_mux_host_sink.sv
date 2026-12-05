@@ -106,7 +106,13 @@ always_comb begin
     if(vfid_C < N_ID && state_C == ST_MUX) begin
         m_axis_tdata = s_axis_tdata[vfid_C];
         m_axis_tkeep = s_axis_tkeep[vfid_C];
-        m_axis_tlast = s_axis_tlast[vfid_C] && last_C;
+        // options here are either
+        // m_axis_tlast = s_axis_tlast[vfid_C] && tlast_C; which is the original Coyote, but I don't know how to set tlast_C in MRC since last write does not necessarily correspond to last packet (in RC last packet was also the one that would not be 64 byte aligned)
+        // or
+        // m_axis_tlast = s_axis_tlast[vfid_C]; but I am unsure about the guarding, probably it would spill on future writes
+        // or
+        // m_axis_tlast = (cnt_C == 0); which is how QDMA does it, but it is not clear if this is correct for XDMA
+        m_axis_tlast = (cnt_C == 0);
         m_axis_tvalid = s_axis_tvalid[vfid_C];
     end
     else begin
