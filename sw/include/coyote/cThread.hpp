@@ -186,6 +186,20 @@ protected:
 	 */
 	void writeQpContext(uint32_t port);
 
+	/// Writes one QP context (3 x 64 bit) to the vFPGA, the last word triggers the qp_interface
+	void writeQpCtxRegs(uint64_t offs_0, uint64_t offs_1, uint64_t offs_2);
+
+	/// Registers the local buffer as the remote (r_key + bounds) and local (bounds) memory region of the QP
+	void registerMr();
+
+	/**
+	 * @brief Sets the local region of the QP (MRC): the buffer its own Writes may read from. A Write whose source is not inside
+	 * [base, base + len) is not sent and moves the QP to ERROR. writeQpContext sets it to the QP buffer: call this after it
+	 * @param base First byte of the region (virtual address, 48 bits)
+	 * @param len Bytes in the region
+	 */
+	void setLocalMemRegion(uint64_t base, uint32_t len);
+
 	/**
 	 * @brief Posts n receive WQEs to the QP: each WriteIMM completion consumes one (MRC). Ignored by the RC (IB) stack
 	 * @param n Number of receive WQEs

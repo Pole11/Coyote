@@ -177,7 +177,7 @@ cThread::cThread(int32_t vfid, pid_t hpid, uint32_t device, std::function<void(i
     qpair = std::make_unique<ibvQp>();
     if (fcnfg.en_rdma) {
         std::default_random_engine rand_gen(seed);
-        std::uniform_int_distribution<int> distr(0, std::numeric_limits<std::uint32_t>::max());
+        std::uniform_int_distribution<uint32_t> distr(0, std::numeric_limits<std::uint32_t>::max());
 
         if (ioctl(fd, IOCTL_GET_IP_ADDRESS, &tmp)) {
 			throw std::runtime_error("ERROR: IOCTL_GET_IP_ADDRESS failed");
@@ -196,7 +196,7 @@ cThread::cThread(int32_t vfid, pid_t hpid, uint32_t device, std::function<void(i
             throw std::runtime_error("ERROR: Coyote PID incorrect, vfid: " + std::to_string(vfid));
         }
         qpair->local.psn = distr(rand_gen) & 0xFFFFFF;      // Generate a random PSN to start with on the local side 
-        qpair->local.rkey = 0;                              // Local rkey is hard-coded to 0 
+        qpair->local.rkey = distr(rand_gen);                // Random rkey, the peer puts it in RETH.r_key
 
         DBG2("cThread: RDMA is enabled, created the local QP with QPN " << qpair->local.qpn << ", local PSN " << qpair->local.psn << ", and local rkey " << qpair->local.rkey);
     }
@@ -1143,19 +1143,8 @@ void cThread::writeQpContext(uint32_t port) {
 
         offs[2] = ((static_cast<uint64_t>((uint64_t) qpair->remote.vaddr) & 0xffffffffffff) << QP_CONTEXT_VADDR_OFFS);
 
-    	
-        // Write this information to the vFPGA configuration registers
-        #ifdef EN_AVX
-        if (fcnfg.en_avx) {
-            cnfg_reg_avx[static_cast<uint32_t>(CnfgAvxRegs::RDMA_CTX_REG)] = _mm256_set_epi64x(0, offs[2], offs[1], offs[0]);
-        } else {
-        #endif
-            cnfg_reg[static_cast<uint32_t>(CnfgLegRegs::RDMA_CTX_REG_0)] = offs[0];
-            cnfg_reg[static_cast<uint32_t>(CnfgLegRegs::RDMA_CTX_REG_1)] = offs[1];
-            cnfg_reg[static_cast<uint32_t>(CnfgLegRegs::RDMA_CTX_REG_2)] = offs[2];
-        #ifdef EN_AVX
-        }
-        #endif
+        writeQpCtxRegs(offs[0], offs[1], offs[2]);
+        registerMr();
 
         // Write connection context - port (given as function argument), local and remote QPN, GID etc. to the config registers 
         offs[0] = ((static_cast<uint64_t>(port) & 0xffff) << CONN_CONTEXT_PORT_OFFS) | 
@@ -1184,6 +1173,44 @@ void cThread::writeQpContext(uint32_t port) {
     }
 }
  
+void cThread::writeQpCtxRegs(uint64_t offs_0, uint64_t offs_1, uint64_t offs_2) {
+    #ifdef EN_AVX
+    if (fcnfg.en_avx) {
+        cnfg_reg_avx[static_cast<uint32_t>(CnfgAvxRegs::RDMA_CTX_REG)] = _mm256_set_epi64x(0, offs_2, offs_1, offs_0);
+    } else {
+    #endif
+        cnfg_reg[static_cast<uint32_t>(CnfgLegRegs::RDMA_CTX_REG_0)] = offs_0;
+        cnfg_reg[static_cast<uint32_t>(CnfgLegRegs::RDMA_CTX_REG_1)] = offs_1;
+        cnfg_reg[static_cast<uint32_t>(CnfgLegRegs::RDMA_CTX_REG_2)] = offs_2;
+    #ifdef EN_AVX
+    }
+    #endif
+
+    // The shell holds one context at a time: let the qp_interface take it before the next one overwrites the registers
+    usleep(SLEEP_TIME);
+}
+
+void cThread::registerMr() {
+    uint64_t base = reinterpret_cast<uint64_t>(qpair->local.vaddr) & 0xffffffffffff;
+    if (qpair->local.size > 0xffffffff) {
+        throw std::runtime_error("ERROR: registerMr - the memory region length is limited to 32 bits");
+    }
+
+    uint64_t qpn = static_cast<uint64_t>(qpair->local.qpn) & 0xffffff;
+    uint64_t len = (qpair->local.size & 0xffffffff) << QP_CONTEXT_RKEY_OFFS;
+    uint64_t key = (static_cast<uint64_t>(qpair->local.rkey) & 0xffffffff) << QP_CONTEXT_RKEY_OFFS;
+
+    // base travels in {remote_psn, local_psn}, i.e. the 48 low bits of the second word; len/key travel in r_key
+    writeQpCtxRegs(qpn | key, 0, QP_CONTEXT_MR_SET_KEY);
+    writeQpCtxRegs(qpn | len, base, QP_CONTEXT_MR_SET_REGION);
+    writeQpCtxRegs(qpn | len, base, QP_CONTEXT_LMR_SET_REGION);
+}
+
+void cThread::setLocalMemRegion(uint64_t base, uint32_t len) {
+    uint64_t qpn = static_cast<uint64_t>(qpair->local.qpn) & 0xffffff;
+    writeQpCtxRegs(qpn | (static_cast<uint64_t>(len) << QP_CONTEXT_RKEY_OFFS), base & 0xffffffffffff, QP_CONTEXT_LMR_SET_REGION);
+}
+
 uint32_t cThread::readAck() {
     DBG3("cThread: Called to read an ACK");
 

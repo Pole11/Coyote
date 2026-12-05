@@ -497,6 +497,10 @@ void cThread::doArpLookup(uint32_t ip_addr) {
 void cThread::writeQpContext(uint32_t port) {
     ASSERT("Networking not implemented in simulation target")
 }
+
+void cThread::setLocalMemRegion(uint64_t base, uint32_t len) {
+    ASSERT("Networking not implemented in simulation target")
+}
  
 uint32_t cThread::readAck() {
     ASSERT("Networking not implemented in simulation target")

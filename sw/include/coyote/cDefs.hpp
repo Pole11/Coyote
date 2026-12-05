@@ -229,6 +229,10 @@ enum class CnfgLegRegs : uint32_t {
 #define QP_CONTEXT_VADDR_OFFS               (0)
 #define QP_CONTEXT_POST_RECV                (0xCAFEBEEF) // vaddr that makes a QP context write a post of receive WQEs (MRC)
 
+#define QP_CONTEXT_MR_SET_KEY               (0xBEEFC0DEULL)
+#define QP_CONTEXT_MR_SET_REGION            (0xBEEFF00DULL)
+#define QP_CONTEXT_LMR_SET_REGION           (0xBEEF10CAULL)
+
 #define CONN_CONTEXT_LQPN_OFFS              (0)
 #define CONN_CONTEXT_RQPN_OFFS              (16)
 #define CONN_CONTEXT_PORT_OFFS              (40)
