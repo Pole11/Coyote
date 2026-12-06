@@ -347,6 +347,21 @@ protected:
 	uint32_t checkCompleted(CoyoteOper oper) const;
 
 	/**
+	 * @brief Returns the number of RDMA operations (READ or WRITE) completed in error
+	 *
+	 * An RDMA operation completes in error when it fails (e.g. a NAK from the remote side, retries exhausted, source buffer
+	 * outside the local memory region) or when it is flushed because its QP went to ERROR: every operation outstanding at that
+	 * moment, and every operation posted afterwards (not sent), completes in error, until the QP is set up again with
+	 * writeQpContext(). Setting up a QP also flushes in error whatever is still outstanding on it.
+	 * Completions in error are also counted by checkCompleted(): checkCompleted() never leaves the caller waiting, this
+	 * tells how many of those completions failed
+	 *
+	 * @return Cumulative number of RDMA completions in error of this thread since the last clearCompleted() call
+	 * @note Needs the AVX configuration interface (fcnfg.en_avx): throws otherwise
+	 */
+	uint32_t checkErrors() const;
+
+	/**
 	 * @brief Clears all the completion counters (for all operations)
 	 */
 	void clearCompleted();

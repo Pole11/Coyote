@@ -252,6 +252,15 @@ logic [31:0] a_data_out_rdma_wr;
 logic [31:0] b_data_out_rdma_wr;
 logic rdma_clear_wr;
 logic [PID_BITS-1:0] rdma_clear_addr_wr;
+
+// RDMA completions in error (ack_t.rsrvd[0]), per pid: read in lane 4 of STAT_DMA_REG + pid, cleared with the RDMA counters
+logic [3:0] a_we_rdma_err;
+logic [PID_BITS-1:0] a_addr_rdma_err;
+logic [31:0] a_data_in_rdma_err;
+logic [31:0] a_data_out_rdma_err;
+logic [31:0] b_data_out_rdma_err;
+logic rdma_err_C;
+logic rdma_clear_err;
 `endif
 
 `ifdef EN_TCP
@@ -777,12 +786,13 @@ always_ff @(posedge aclk) begin
   end 
 end
 
-assign axi_rdata_bram[AVX_DATA_BITS-1:128] = 0; 
+assign axi_rdata_bram[AVX_DATA_BITS-1:160] = 0; 
 assign axi_rdata_bram[63:0] = {b_data_out_wr, b_data_out_rd};
 `ifdef EN_RDMA
 assign axi_rdata_bram[64+:64] = {b_data_out_rdma_wr, b_data_out_rdma_rd};
+assign axi_rdata_bram[128+:32] = b_data_out_rdma_err;
 `else 
-assign axi_rdata_bram[64+:64] = 0;
+assign axi_rdata_bram[64+:96] = 0;
 `endif
 
 // ---------------------------------------------------------------------------------------- 
@@ -1225,6 +1235,30 @@ ram_tp_nc #(
     .a_data_in(a_data_in_rdma_wr),
     .a_data_out(a_data_out_rdma_wr),
     .b_data_out(b_data_out_rdma_wr)
+);
+
+// ERR: counts the completions (read or write) that carry the error bit. Same two-cycle read-modify-write as the counters above:
+// the address is the pid of the completion waiting in rdma_done, the increment happens in the cycle it is accepted
+assign rdma_clear_err = rdma_clear_rd || rdma_clear_wr;
+assign rdma_err_C = rdma_done.valid && rdma_done.ready && rdma_done.data.rsrvd[0];
+
+assign a_we_rdma_err = (rdma_clear_err || rdma_err_C) ? ~0 : 0;
+assign a_data_in_rdma_err = rdma_clear_err ? 0 : a_data_out_rdma_err + 1;
+assign a_addr_rdma_err = rdma_clear_rd ? rdma_clear_addr_rd : rdma_clear_wr ? rdma_clear_addr_wr : rdma_done.data.pid;
+
+ram_tp_nc #(
+    .ADDR_BITS(PID_BITS),
+    .DATA_BITS(32)
+) inst_rdma_ack_err (
+    .clk(aclk),
+    .a_en(1'b1),
+    .a_we(a_we_rdma_err),
+    .a_addr(a_addr_rdma_err),
+    .b_en(1'b1),
+    .b_addr(b_addr_rdma_wr),
+    .a_data_in(a_data_in_rdma_err),
+    .a_data_out(a_data_out_rdma_err),
+    .b_data_out(b_data_out_rdma_err)
 );
 
 // RDMA qp interface

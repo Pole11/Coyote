@@ -123,7 +123,8 @@ assign rdma_ack.data.ack.vfid = ack_meta_data[32+PID_BITS+:DEST_BITS];
 assign rdma_ack.data.ack.host = ack_meta_data[32+RDMA_QPN_BITS+:1];
 assign rdma_ack.data.ack.dest = ack_meta_data[32+RDMA_QPN_BITS+1+:DEST_BITS];
 assign rdma_ack.data.ack.strm = ack_meta_data[32+RDMA_QPN_BITS+1+DEST_BITS+:STRM_BITS];
-assign rdma_ack.data.ack.rsrvd = 0;
+// rsrvd[0]: completed in error (ackMeta.err of mrc_transport_protocol): the work request failed or was flushed because its QP is in ERROR
+assign rdma_ack.data.ack.rsrvd = {{($bits(rdma_ack.data.ack.rsrvd)-1){1'b0}}, ack_meta_data[32+RDMA_QPN_BITS+1+DEST_BITS+STRM_BITS+1+:1]};
 assign rdma_ack.data.last = ack_meta_data[32+RDMA_QPN_BITS+1+DEST_BITS+STRM_BITS+:1];
 
 // WriteIMM completions: immMeta = {last, imm, qpn} (first field in the low bits), qpn = {vfid, pid} as for the ACKs

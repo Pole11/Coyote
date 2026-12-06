@@ -465,6 +465,11 @@ void cThread::invoke(CoyoteOper oper, tcpSg sg, bool last) {
     ASSERT("Networking not implemented in simulation target!")
 }
 
+uint32_t cThread::checkErrors() const {
+    ASSERT("Networking not implemented in simulation target!")
+    return 0;
+}
+
 uint32_t cThread::checkCompleted(CoyoteOper oper) const {
     if (isRemoteRdma(oper)) {ASSERT("Networking not implemented in simulation target!")}
     if (isRemoteTcp(oper)) {ASSERT("Networking not implemented in simulation target!")}
