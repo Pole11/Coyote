@@ -117,7 +117,10 @@ int main(int argc, char *argv[]) {
         while (coyote_thread.getCSR(0) >> 63) {}                 // drop WriteIMM completions of the previous run
         coyote_thread.postRecv(RECVS);
     };
+    std::vector<uint32_t> run_crcs; // memory CRC32 of each finished run, run i at index i-1
     auto print_cmd = [&]() {
+        printf("Runs done so far:%s\n", run_crcs.empty() ? " none" : "");
+        for (size_t r = 0; r < run_crcs.size(); r++) printf("  run %2zu: CRC32 0x%08x\n", r + 1, run_crcs[r]);
         printf("Waiting for packets (Ctrl+C to stop). Run this on the requestor host:\n");
         printf("%s FPGA_QPN=0x%x FIRST_PSN=0x%x VADDR_BASE=0x%lx R_KEY=0x%x\n\n",
                TEST_CMD, qp->local.qpn, qp->local.psn, (uint64_t) mem, qp->local.rkey);
@@ -201,7 +204,8 @@ int main(int argc, char *argv[]) {
         }
         if (busy && idle_ms >= IDLE_MS) { // the test run is over
             run++;
-            printf("\nRun %u done: memory CRC32 0x%08x (%u bytes)\n", run, crc32(mem, mem_size), mem_size);
+            run_crcs.push_back(crc32(mem, mem_size));
+            printf("\nRun %u done: memory CRC32 0x%08x (%u bytes)\n", run, run_crcs.back(), mem_size);
             reset_qp();
             std::fill(seen.begin(), seen.end(), CANARY);
             printf("\nNo packet for %u ms: QP reset, memory refilled with 0x%02x\n", IDLE_MS, CANARY);

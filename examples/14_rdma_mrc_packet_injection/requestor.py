@@ -291,7 +291,14 @@ def receive_loop(sock, stop):
             on_packet(data)
 
 
+def udp_in_errors():
+    with open("/proc/net/snmp") as f:
+        rows = [l.split() for l in f if l.startswith("Udp:")]
+    return int(rows[1][rows[0].index("InErrors")])
+
+
 def run(steps):
+    udp_err_before = udp_in_errors()
     rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     rx.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     bind_to_iface(rx)
@@ -319,7 +326,8 @@ def run(steps):
     else:
         print(f"\033[32mPASS\033[0m: every expected packet arrived")
 
-    print("Run grep Udp: /proc/net/snmp | awk 'NR==1{for(i=1;i<=NF;i++)h[i]=$i} NR==2{for(i=1;i<=NF;i++) if(h[i]==\"InErrors\") print \"Udp InErrors:\", $i}' to check for dropped NACKs (they have strange length so they are dropped)")
+    udp_err_delta = udp_in_errors() - udp_err_before
+    print(f"Udp InErrors during the run: {udp_err_delta}" + (" (these might be NACKs with a length mismatch, as the MRC spec asks, dropped by the kernel)" if udp_err_delta else ""))
 
 
 P = config.FIRST_PSN
@@ -498,6 +506,18 @@ steps = [
 
     # ONLY longer than PMTU: NAK Invalid Request, QP to ERROR
     step(make_write(P + 14, payload_len=PMTU + 4), expect_nak(1, psn=(P + 14) % 2**24, msn=5), wait=NEW_QP),
+    
+    # --- zero-length Writes and WriteIMMs (fixes: zero-length Write, nodata). ./test must print the ImmDt 0xe0000001 .. 0xe0000006
+    # in this order, and the memory rows +0x040 (11..), +0x0c0 (31..), +0x100 (51..), +0x200 (81..) ---
+    step(make_write(P, opcode=WRITE_ONLY_IMM, payload_len=0, rqmsn=1, imm=0xe0000001), expect_ack(P, msn=1), expect_sack(P, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),  # zero-length ONLY_IMM in order: released at once, nodata
+    step(make_write(P + 1, seed=0x11), expect_ack(P + 1, msn=2), expect_sack(P + 1, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),  # row +0x040: the data path still works after it
+    step(make_write(P + 3, opcode=WRITE_ONLY_IMM, seed=0x31, rqmsn=2, imm=0xe0000002), expect_sack(P + 1, ack_psn_offset=2, sack_offset=0, sack_bitmap=0x5, ooo_count=1)),  # WriteIMM ahead of a hole: row +0x0c0 written now, ImmDt held
+    step(make_write(P + 2, payload_len=0), expect_ack(P + 3, msn=4), expect_sack(P + 3, ack_psn_offset=-1, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),  # zero-length ONLY closes the hole: releases 0xe0000002, nodata
+    step(make_write(P + 5, opcode=WRITE_ONLY_IMM, payload_len=0, rqmsn=3, imm=0xe0000003), expect_sack(P + 3, ack_psn_offset=2, sack_offset=0, sack_bitmap=0x5, ooo_count=1)),  # zero-length ONLY_IMM ahead of a hole: held
+    step(make_write(P + 4, seed=0x51), expect_ack(P + 5, msn=6), expect_sack(P + 5, ack_psn_offset=-1, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),  # row +0x100: a Write with data closes the hole, 0xe0000003 waits for its write completion
+    step(make_write(P + 6, opcode=WRITE_ONLY_IMM, payload_len=0, rqmsn=4, imm=0xe0000004), expect_ack(P + 6, msn=7), expect_sack(P + 6, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),  # two zero-length ONLY_IMM back to back
+    step(make_write(P + 7, opcode=WRITE_ONLY_IMM, payload_len=0, rqmsn=5, imm=0xe0000005), expect_ack(P + 7, msn=8), expect_sack(P + 7, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),
+    step(make_write(P + 8, opcode=WRITE_ONLY_IMM, seed=0x81, rqmsn=6, imm=0xe0000006), expect_ack(P + 8, msn=9), expect_sack(P + 8, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0), wait=NEW_QP),  # row +0x200: a WriteIMM with data after them still needs its own completion
 ]
 
 CANARY = 0xEE  # CANARY of ./test
