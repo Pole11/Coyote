@@ -24,19 +24,21 @@ for arg in sys.argv[1:]:
     name, value = arg.split("=")
     setattr(config, name, int(value, 0))
 
-N_QPS = 5  # QPs set up by ./test (N_QPS in main.cpp), named A, B, C, ...
-QP_NAMES = [chr(ord("A") + i) for i in range(N_QPS)]
+N_QPS = getattr(config, "N_QPS", 1)  # QPs set up by ./test (its -n option), as it prints it (N_QPS=...)
+VFPGA = getattr(config, "VFPGA", 0)  # vFPGA of the QPs, as ./test prints it (VFPGA=...)
+# names as in main.cpp: vFPGA id + two letters, V0_AA, V0_AB, ..., V0_AZ, V0_BA, ...
+QP_NAMES = [f"V{VFPGA}_{chr(ord('A') + i // 26)}{chr(ord('A') + i % 26)}" for i in range(N_QPS)]
 
 
 def qp_value(name, i):
-    # config value of QP i, as ./test prints them: FIRST_PSN_A, FIRST_PSN_B, ...
+    # config value of QP i, as ./test prints them: FIRST_PSN_V0_AA, FIRST_PSN_V0_AB, ...
     return getattr(config, f"{name}_{QP_NAMES[i]}")
 
 
-missing = [f"{name}_{letter}" for letter in QP_NAMES for name in ("FPGA_QPN", "FIRST_PSN", "VADDR_BASE", "R_KEY")
-           if not hasattr(config, f"{name}_{letter}")]
+missing = [f"{name}_{qp}" for qp in QP_NAMES for name in ("FPGA_QPN", "FIRST_PSN", "VADDR_BASE", "R_KEY")
+           if not hasattr(config, f"{name}_{qp}")]
 if missing:
-    sys.exit(f"missing {', '.join(missing)}: run the command printed by ./test (N_QPS = {N_QPS} must match main.cpp)")
+    sys.exit(f"missing {', '.join(missing)}: run the command printed by ./test (N_QPS = {N_QPS} must match -n of ./test)")
 
 FPGA_QPN   = [qp_value("FPGA_QPN", i) for i in range(N_QPS)]
 FIRST_PSN  = [qp_value("FIRST_PSN", i) for i in range(N_QPS)]
@@ -46,7 +48,7 @@ REMOTE_QPN = [0x100 + i for i in range(N_QPS)]  # remote.qpn of each FPGA QP in 
 
 
 def qp_name(qpn, qpns):
-    # letter of the QP whose QPN (in qpns) is qpn, "-" for a QPN no QP has (packets sent to invalid QPs)
+    # name of the QP whose QPN (in qpns) is qpn, "-" for a QPN no QP has (packets sent to invalid QPs)
     return QP_NAMES[qpns.index(qpn)] if qpn in qpns else "-"
 
 
