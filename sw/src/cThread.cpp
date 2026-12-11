@@ -27,6 +27,7 @@
 #include <coyote/cThread.hpp>
 
 #include <chrono>
+#include <mutex>
 #include <string>
 #include <random>
 #include <fstream>
@@ -176,7 +177,9 @@ cThread::cThread(int32_t vfid, pid_t hpid, uint32_t device, std::function<void(i
     // Set the local QP, if RDMA is enabled
     qpair = std::make_unique<ibvQp>();
     if (fcnfg.en_rdma) {
-        std::default_random_engine rand_gen(seed);
+        // one generator for the whole process: every cThread (QP) of the process gets its own PSN and R_Key
+        static std::default_random_engine rand_gen(seed);
+        static std::mutex rand_mtx;
         std::uniform_int_distribution<uint32_t> distr(0, std::numeric_limits<std::uint32_t>::max());
 
         if (ioctl(fd, IOCTL_GET_IP_ADDRESS, &tmp)) {
@@ -195,8 +198,11 @@ cThread::cThread(int32_t vfid, pid_t hpid, uint32_t device, std::function<void(i
         if (qpair->local.qpn == -1) {
             throw std::runtime_error("ERROR: Coyote PID incorrect, vfid: " + std::to_string(vfid));
         }
-        qpair->local.psn = distr(rand_gen) & 0xFFFFFF;      // Generate a random PSN to start with on the local side 
-        qpair->local.rkey = distr(rand_gen);                // Random rkey, the peer puts it in RETH.r_key
+        {
+            std::lock_guard<std::mutex> lock(rand_mtx);     // cThreads may be created from several threads
+            qpair->local.psn = distr(rand_gen) & 0xFFFFFF;  // Generate a random PSN to start with on the local side
+            qpair->local.rkey = distr(rand_gen);            // Random rkey, the peer puts it in RETH.r_key
+        }
 
         DBG2("cThread: RDMA is enabled, created the local QP with QPN " << qpair->local.qpn << ", local PSN " << qpair->local.psn << ", and local rkey " << qpair->local.rkey);
     }

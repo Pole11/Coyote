@@ -1,6 +1,6 @@
 IFACE = "data1"
 
-MY_IP = "10.253.74.70"
+MY_IP = "10.253.74.78"
 
 FPGA_MAC = "00:0a:35:02:9d:e5"
 FPGA_IP = "10.253.74.68"
@@ -17,3 +17,8 @@ R_KEY = 0x1234
 VADDR_BASE = 0x1000
 
 RX_TIMEOUT = 2.0
+# QP B (second QP of ./test): overridden by the command ./test prints
+FPGA_QPN_B = 0x0009
+FIRST_PSN_B = 0x0A0B00
+R_KEY_B = 0x1235
+VADDR_BASE_B = 0x200000
