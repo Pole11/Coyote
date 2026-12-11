@@ -24,6 +24,32 @@ for arg in sys.argv[1:]:
     name, value = arg.split("=")
     setattr(config, name, int(value, 0))
 
+N_QPS = 5  # QPs set up by ./test (N_QPS in main.cpp), named A, B, C, ...
+QP_NAMES = [chr(ord("A") + i) for i in range(N_QPS)]
+
+
+def qp_value(name, i):
+    # config value of QP i, as ./test prints them: FIRST_PSN_A, FIRST_PSN_B, ...
+    return getattr(config, f"{name}_{QP_NAMES[i]}")
+
+
+missing = [f"{name}_{letter}" for letter in QP_NAMES for name in ("FPGA_QPN", "FIRST_PSN", "VADDR_BASE", "R_KEY")
+           if not hasattr(config, f"{name}_{letter}")]
+if missing:
+    sys.exit(f"missing {', '.join(missing)}: run the command printed by ./test (N_QPS = {N_QPS} must match main.cpp)")
+
+FPGA_QPN   = [qp_value("FPGA_QPN", i) for i in range(N_QPS)]
+FIRST_PSN  = [qp_value("FIRST_PSN", i) for i in range(N_QPS)]
+VADDR_BASE = [qp_value("VADDR_BASE", i) for i in range(N_QPS)]
+R_KEY      = [qp_value("R_KEY", i) for i in range(N_QPS)]
+REMOTE_QPN = [0x100 + i for i in range(N_QPS)]  # remote.qpn of each FPGA QP in main.cpp: dest_qp of its replies
+
+
+def qp_name(qpn, qpns):
+    # letter of the QP whose QPN (in qpns) is qpn, "-" for a QPN no QP has (packets sent to invalid QPs)
+    return QP_NAMES[qpns.index(qpn)] if qpn in qpns else "-"
+
+
 expected_ctrl_pkts = []
 unexpected_ctrl_pkts = []  # replies no step expects: a reply where the FPGA must stay silent
 
@@ -105,18 +131,19 @@ def make_write(psn, opcode=WRITE_ONLY, payload=None, payload_len=64, seed=0,
                dest_qp=None, p_key=None, ar=True, rtx=False, ts=False,
                rqmsn=0, msn=0, tx_timestamp=0, tsr=0, ftype=1,
                va=None, r_key=None, dma_len=None, imm=0,
-               pad_count=None, src_port=None, dscp=0, ecn=0):
-    # use default values for any fields that were not specified
+               pad_count=None, src_port=None, dscp=0, ecn=0, qp=0):
+    # use default values for any fields that were not specified: QPN, R_Key and memory region of QP qp (0 = A, 1 = B, ...),
+    # va from its FIRST_PSN
     if payload is None:
         payload = build_payload(payload_len, seed)
     if dest_qp is None:
-        dest_qp = config.FPGA_QPN
+        dest_qp = FPGA_QPN[qp]
     if p_key is None:
         p_key = config.P_KEY
     if va is None:
-        va = config.VADDR_BASE + ((psn - config.FIRST_PSN) % 2**24) * len(payload)
+        va = VADDR_BASE[qp] + ((psn - FIRST_PSN[qp]) % 2**24) * len(payload)
     if r_key is None:
-        r_key = config.R_KEY
+        r_key = R_KEY[qp]
     if dma_len is None:
         dma_len = len(payload)
     if pad_count is None:
@@ -137,18 +164,6 @@ def make_write(psn, opcode=WRITE_ONLY, payload=None, payload_len=64, seed=0,
     return frame
 
 
-REMOTE_QPN_A, REMOTE_QPN_B = 0x100, 0x101   # remote.qpn of each FPGA QP in main.cpp: dest_qp of its replies
-
-
-def make_write_b(psn, **fields):
-    # a Write to QP B: its QPN, R_Key and memory region, PSN relative to B's FIRST_PSN
-    fields.setdefault("dest_qp", config.FPGA_QPN_B)
-    fields.setdefault("r_key", config.R_KEY_B)
-    if "va" not in fields:
-        fields["va"] = config.VADDR_BASE_B + ((psn - config.FIRST_PSN_B) % 2**24) * fields.get("payload_len", 64)
-    return make_write(psn, **fields)
-
-
 def expect_ack(psn, **fields):
     return {"type": "ACK", "psn": psn % 2**24, **fields}
 
@@ -167,6 +182,11 @@ def expect_nack(psn, reason, **fields):
 
 
 def step(packet, *expected, wait=0):
+    # every reply of a QP carries its remote QPN (dest_qp): an expectation only matches a reply of the QP it was sent to
+    dest_qp = packet["write"]["dest_qp"]
+    if dest_qp in FPGA_QPN:
+        for e in expected:
+            e.setdefault("dest_qp", REMOTE_QPN[FPGA_QPN.index(dest_qp)])
     return {"send": packet, "expect": list(expected), "wait": wait}
 
 
@@ -261,11 +281,12 @@ def show(fields):
 
 def on_packet(roce_bytes):
     received = parse_ctrl(roce_bytes)
+    qp = qp_name(received["dest_qp"], REMOTE_QPN)
     if find_expected(received):
-        print(f"\033[32m[RX EXPECTED]\033[0m   {show(received)}")
+        print(f"\033[32m[RX EXPECTED]\033[0m   QP {qp}: {show(received)}")
     else:
         unexpected_ctrl_pkts.append(received)
-        print(f"\033[33m[RX UNEXPECTED]\033[0m {show(received)}")
+        print(f"\033[33m[RX UNEXPECTED]\033[0m QP {qp}: {show(received)}")
 
 tx_sockets = {}
 
@@ -323,7 +344,8 @@ def run(steps):
     for s in steps:
         expected_ctrl_pkts.extend(s["expect"])
         send(s["send"])
-        print(f"[TX] {show(parse_bth(s['send']['payload']))}")
+        bth = parse_bth(s["send"]["payload"])
+        print(f"[TX]            QP {qp_name(bth['dest_qp'], FPGA_QPN)}: {show(bth)}")
         time.sleep(s["wait"])
 
     time.sleep(config.RX_TIMEOUT)
@@ -332,7 +354,7 @@ def run(steps):
     rx.close()
 
     for expected in expected_ctrl_pkts:
-        print(f"\033[35m[MISSING]\033[0m       {show(expected)}")
+        print(f"\033[35m[MISSING]\033[0m       QP {qp_name(expected.get('dest_qp'), REMOTE_QPN)}: {show(expected)}")
     if expected_ctrl_pkts or unexpected_ctrl_pkts:
         print(f"\033[31mFAIL\033[0m: {len(expected_ctrl_pkts)} expected packet(s) did not arrive, {len(unexpected_ctrl_pkts)} unexpected")
     else:
@@ -342,12 +364,10 @@ def run(steps):
     print(f"Udp InErrors during the run: {udp_err_delta}" + (" (these might be NACKs with a length mismatch, as the MRC spec asks, dropped by the kernel)" if udp_err_delta else ""))
 
 
-P = config.FIRST_PSN
+P = FIRST_PSN[0]  # first PSN of QP A; FIRST_PSN[i] for the others
 PMTU = 4096         # PMTU_BYTES of the Coyote build
 MEM_SIZE = 1 << 20  # -X of ./test
 NEW_QP = 4          # seconds without packets: more than IDLE_MS of ./test, which then sets the QP up again
-
-PB = config.FIRST_PSN_B  # first PSN of QP B
 
 steps = [
     # --- QP 1: in order, out of order, duplicates, window (your 6 steps first) ---
@@ -403,14 +423,14 @@ steps = [
 
     # zero-length ONLY: ACKed; it accesses no memory, so a wrong R_Key is not checked
     step(make_write(P + 20, payload_len=0), expect_ack(P + 20, msn=21), expect_sack(P + 20, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),
-    step(make_write(P + 21, payload_len=0, r_key=config.R_KEY ^ 0xFFFF), expect_ack(P + 21, msn=22), expect_sack(P + 21, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),
+    step(make_write(P + 21, payload_len=0, r_key=R_KEY[0] ^ 0xFFFF), expect_ack(P + 21, msn=22), expect_sack(P + 21, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),
 
     # padding: 1..3 pad bytes are not written (memory rows of ./test), sizes around a 4-byte boundary
-    step(make_write(P + 22, payload_len=1, seed=0x10, va=config.VADDR_BASE + 22 * 64), expect_ack(P + 22, msn=23), expect_sack(P + 22, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),
-    step(make_write(P + 23, payload_len=2, seed=0x20, va=config.VADDR_BASE + 23 * 64), expect_ack(P + 23, msn=24), expect_sack(P + 23, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),
-    step(make_write(P + 24, payload_len=3, seed=0x30, va=config.VADDR_BASE + 24 * 64), expect_ack(P + 24, msn=25), expect_sack(P + 24, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),
-    step(make_write(P + 25, payload_len=63, seed=0x40, va=config.VADDR_BASE + 25 * 64), expect_ack(P + 25, msn=26), expect_sack(P + 25, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),
-    step(make_write(P + 26, payload_len=45, seed=0x50, ts=True, va=config.VADDR_BASE + 26 * 64), expect_ack(P + 26, msn=27), expect_sack(P + 26, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),
+    step(make_write(P + 22, payload_len=1, seed=0x10, va=VADDR_BASE[0] + 22 * 64), expect_ack(P + 22, msn=23), expect_sack(P + 22, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),
+    step(make_write(P + 23, payload_len=2, seed=0x20, va=VADDR_BASE[0] + 23 * 64), expect_ack(P + 23, msn=24), expect_sack(P + 23, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),
+    step(make_write(P + 24, payload_len=3, seed=0x30, va=VADDR_BASE[0] + 24 * 64), expect_ack(P + 24, msn=25), expect_sack(P + 24, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),
+    step(make_write(P + 25, payload_len=63, seed=0x40, va=VADDR_BASE[0] + 25 * 64), expect_ack(P + 25, msn=26), expect_sack(P + 25, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),
+    step(make_write(P + 26, payload_len=45, seed=0x50, ts=True, va=VADDR_BASE[0] + 26 * 64), expect_ack(P + 26, msn=27), expect_sack(P + 26, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),
 
     # Write with Immediate (./test prints the ImmDt): RQMSN starts at 1. Two WriteIMMs ahead of a hole are completed
     # together by the packet that closes it, in RQMSN order: 0x22222222, 0x33333333, 0x44444444
@@ -440,8 +460,8 @@ steps = [
     step(make_write(P + 47, ar=False), expect_sack(P + 47, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),
 
     # not this QP: QPN >= MAX_QPS (would alias the QP on 8 or 16 bits) and a non-MRC opcode are dropped silently
-    step(make_write(P + 48, dest_qp=config.FPGA_QPN + 0x100)),
-    step(make_write(P + 48, dest_qp=config.FPGA_QPN | 0x010000)),
+    step(make_write(P + 48, dest_qp=FPGA_QPN[0] + 0x100)),
+    step(make_write(P + 48, dest_qp=FPGA_QPN[0] | 0x010000)),
     step(make_write(P + 48, opcode=0xa)),  # RC WRITE ONLY
     step(make_write(P + 48), expect_ack(P + 48, msn=49), expect_sack(P + 48, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),  # still a new PSN: none of the three above touched the QP
 
@@ -480,12 +500,12 @@ steps = [
     step(make_write(P + 3), wait=NEW_QP),  # QP in ERROR: no reply
 
     # R_Key violation (Table 6-14): NAK Remote Access Error, QP to ERROR
-    step(make_write(P, r_key=config.R_KEY ^ 0xFFFF), expect_nak(2, psn=P % 2**24, msn=0), wait=NEW_QP),
+    step(make_write(P, r_key=R_KEY[0] ^ 0xFFFF), expect_nak(2, psn=P % 2**24, msn=0), wait=NEW_QP),
 
     # memory region bounds: the last 64 bytes are accepted, a Write across the end or below the start is not
-    step(make_write(P, va=config.VADDR_BASE + MEM_SIZE - 64), expect_ack(P, msn=1), expect_sack(P, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),
-    step(make_write(P + 1, va=config.VADDR_BASE + MEM_SIZE - 32), expect_nak(2, psn=(P + 1) % 2**24, msn=1), wait=NEW_QP),
-    step(make_write(P, va=config.VADDR_BASE - 64), expect_nak(2, psn=P % 2**24, msn=0), wait=NEW_QP),
+    step(make_write(P, va=VADDR_BASE[0] + MEM_SIZE - 64), expect_ack(P, msn=1), expect_sack(P, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),
+    step(make_write(P + 1, va=VADDR_BASE[0] + MEM_SIZE - 32), expect_nak(2, psn=(P + 1) % 2**24, msn=1), wait=NEW_QP),
+    step(make_write(P, va=VADDR_BASE[0] - 64), expect_nak(2, psn=P % 2**24, msn=0), wait=NEW_QP),
 
     # max_wimm_inflight = 32: after RQMSN 1 the head is 2, RQMSN 33 still fits, RQMSN 34 does not: NAK Invalid Request
     step(make_write(P, ar=False)),
@@ -495,28 +515,28 @@ steps = [
     step(make_write(P + 2), wait=NEW_QP),  # QP in ERROR: no reply, the ImmDt of RQMSN 33 is never released
 
     # --- multi-packet messages: FIRST / MIDDLE carry exactly PMTU bytes, the interface needs an MTU of at least 4200 ---
-    step(make_write(P, opcode=WRITE_FIRST, payload_len=PMTU, seed=0xa1, va=config.VADDR_BASE + 0x10000, dma_len=2 * PMTU + 100), expect_ack(P, msn=0), expect_sack(P, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),
-    step(make_write(P + 1, opcode=WRITE_MIDDLE, payload_len=PMTU, seed=0xa2, va=config.VADDR_BASE + 0x10000 + PMTU, dma_len=2 * PMTU + 100), expect_ack(P + 1, msn=0), expect_sack(P + 1, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),
-    step(make_write(P + 2, opcode=WRITE_LAST, payload_len=100, seed=0xa3, va=config.VADDR_BASE + 0x10000 + 2 * PMTU, dma_len=2 * PMTU + 100), expect_ack(P + 2, msn=1), expect_sack(P + 2, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),
+    step(make_write(P, opcode=WRITE_FIRST, payload_len=PMTU, seed=0xa1, va=VADDR_BASE[0] + 0x10000, dma_len=2 * PMTU + 100), expect_ack(P, msn=0), expect_sack(P, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),
+    step(make_write(P + 1, opcode=WRITE_MIDDLE, payload_len=PMTU, seed=0xa2, va=VADDR_BASE[0] + 0x10000 + PMTU, dma_len=2 * PMTU + 100), expect_ack(P + 1, msn=0), expect_sack(P + 1, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),
+    step(make_write(P + 2, opcode=WRITE_LAST, payload_len=100, seed=0xa3, va=VADDR_BASE[0] + 0x10000 + 2 * PMTU, dma_len=2 * PMTU + 100), expect_ack(P + 2, msn=1), expect_sack(P + 2, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),
 
     # TSETH on every packet, message ending with LAST_IMM (ImmDt 0x5A5A5A5A)
-    step(make_write(P + 3, opcode=WRITE_FIRST, payload_len=PMTU, ts=True, tx_timestamp=0x1111, rqmsn=1, va=config.VADDR_BASE + 0x14000, dma_len=PMTU + 50), expect_ack(P + 3, msn=1), expect_sack(P + 3, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0, tx_timestamp=0x1111)),
-    step(make_write(P + 4, opcode=WRITE_LAST_IMM, payload_len=50, ts=True, tx_timestamp=0x2222, rqmsn=1, va=config.VADDR_BASE + 0x14000 + PMTU, dma_len=PMTU + 50, imm=0x5a5a5a5a), expect_ack(P + 4, msn=2), expect_sack(P + 4, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0, tx_timestamp=0x2222)),
+    step(make_write(P + 3, opcode=WRITE_FIRST, payload_len=PMTU, ts=True, tx_timestamp=0x1111, rqmsn=1, va=VADDR_BASE[0] + 0x14000, dma_len=PMTU + 50), expect_ack(P + 3, msn=1), expect_sack(P + 3, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0, tx_timestamp=0x1111)),
+    step(make_write(P + 4, opcode=WRITE_LAST_IMM, payload_len=50, ts=True, tx_timestamp=0x2222, rqmsn=1, va=VADDR_BASE[0] + 0x14000 + PMTU, dma_len=PMTU + 50, imm=0x5a5a5a5a), expect_ack(P + 4, msn=2), expect_sack(P + 4, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0, tx_timestamp=0x2222)),
 
     # two messages out of order: A = P + 5..8, B = P + 9..11 (testbench rows 15a-h)
-    step(make_write(P + 10, opcode=WRITE_MIDDLE, payload_len=PMTU, ar=False, va=config.VADDR_BASE + 0x30000 + PMTU, dma_len=2 * PMTU + 50)),
-    step(make_write(P + 7, opcode=WRITE_MIDDLE, payload_len=PMTU, ar=False, va=config.VADDR_BASE + 0x20000 + 2 * PMTU, dma_len=3 * PMTU + 100)),
-    step(make_write(P + 11, opcode=WRITE_LAST, payload_len=50, va=config.VADDR_BASE + 0x30000 + 2 * PMTU, dma_len=2 * PMTU + 50), expect_sack(P + 4, ack_psn_offset=7, sack_offset=0, sack_bitmap=0xc9, ooo_count=3)),
-    step(make_write(P + 5, opcode=WRITE_FIRST, payload_len=PMTU, ar=False, va=config.VADDR_BASE + 0x20000, dma_len=3 * PMTU + 100)),
-    step(make_write(P + 8, opcode=WRITE_LAST, payload_len=100, va=config.VADDR_BASE + 0x20000 + 3 * PMTU, dma_len=3 * PMTU + 100), expect_sack(P + 5, ack_psn_offset=3, sack_offset=0, sack_bitmap=0x6d, ooo_count=4)),
-    step(make_write(P + 9, opcode=WRITE_FIRST, payload_len=PMTU, ar=False, va=config.VADDR_BASE + 0x30000, dma_len=2 * PMTU + 50)),
-    step(make_write(P + 10, opcode=WRITE_MIDDLE, payload_len=PMTU, va=config.VADDR_BASE + 0x30000 + PMTU, dma_len=2 * PMTU + 50), expect_ack(P + 5, msn=2), expect_sack(P + 5, ack_psn_offset=5, sack_offset=0, sack_bitmap=0x7d, ooo_count=5)),  # duplicate
-    step(make_write(P + 6, opcode=WRITE_MIDDLE, payload_len=PMTU, ar=False, va=config.VADDR_BASE + 0x20000 + PMTU, dma_len=3 * PMTU + 100), expect_ack(P + 11, msn=4), expect_sack(P + 11, ack_psn_offset=-5, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),  # closes the hole: both messages complete
+    step(make_write(P + 10, opcode=WRITE_MIDDLE, payload_len=PMTU, ar=False, va=VADDR_BASE[0] + 0x30000 + PMTU, dma_len=2 * PMTU + 50)),
+    step(make_write(P + 7, opcode=WRITE_MIDDLE, payload_len=PMTU, ar=False, va=VADDR_BASE[0] + 0x20000 + 2 * PMTU, dma_len=3 * PMTU + 100)),
+    step(make_write(P + 11, opcode=WRITE_LAST, payload_len=50, va=VADDR_BASE[0] + 0x30000 + 2 * PMTU, dma_len=2 * PMTU + 50), expect_sack(P + 4, ack_psn_offset=7, sack_offset=0, sack_bitmap=0xc9, ooo_count=3)),
+    step(make_write(P + 5, opcode=WRITE_FIRST, payload_len=PMTU, ar=False, va=VADDR_BASE[0] + 0x20000, dma_len=3 * PMTU + 100)),
+    step(make_write(P + 8, opcode=WRITE_LAST, payload_len=100, va=VADDR_BASE[0] + 0x20000 + 3 * PMTU, dma_len=3 * PMTU + 100), expect_sack(P + 5, ack_psn_offset=3, sack_offset=0, sack_bitmap=0x6d, ooo_count=4)),
+    step(make_write(P + 9, opcode=WRITE_FIRST, payload_len=PMTU, ar=False, va=VADDR_BASE[0] + 0x30000, dma_len=2 * PMTU + 50)),
+    step(make_write(P + 10, opcode=WRITE_MIDDLE, payload_len=PMTU, va=VADDR_BASE[0] + 0x30000 + PMTU, dma_len=2 * PMTU + 50), expect_ack(P + 5, msn=2), expect_sack(P + 5, ack_psn_offset=5, sack_offset=0, sack_bitmap=0x7d, ooo_count=5)),  # duplicate
+    step(make_write(P + 6, opcode=WRITE_MIDDLE, payload_len=PMTU, ar=False, va=VADDR_BASE[0] + 0x20000 + PMTU, dma_len=3 * PMTU + 100), expect_ack(P + 11, msn=4), expect_sack(P + 11, ack_psn_offset=-5, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),  # closes the hole: both messages complete
 
     # a full-PMTU LAST with AR = 0 completes its message without an ACK; its retransmission (rtx) is a duplicate
-    step(make_write(P + 12, opcode=WRITE_FIRST, payload_len=PMTU, va=config.VADDR_BASE + 0x40000, dma_len=2 * PMTU), expect_ack(P + 12, msn=4), expect_sack(P + 12, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),
-    step(make_write(P + 13, opcode=WRITE_LAST, payload_len=PMTU, ar=False, va=config.VADDR_BASE + 0x40000 + PMTU, dma_len=2 * PMTU)),
-    step(make_write(P + 13, opcode=WRITE_LAST, payload_len=PMTU, rtx=True, va=config.VADDR_BASE + 0x40000 + PMTU, dma_len=2 * PMTU), expect_ack(P + 13, msn=5), expect_sack(P + 13, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0, rtx=1)),
+    step(make_write(P + 12, opcode=WRITE_FIRST, payload_len=PMTU, va=VADDR_BASE[0] + 0x40000, dma_len=2 * PMTU), expect_ack(P + 12, msn=4), expect_sack(P + 12, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),
+    step(make_write(P + 13, opcode=WRITE_LAST, payload_len=PMTU, ar=False, va=VADDR_BASE[0] + 0x40000 + PMTU, dma_len=2 * PMTU)),
+    step(make_write(P + 13, opcode=WRITE_LAST, payload_len=PMTU, rtx=True, va=VADDR_BASE[0] + 0x40000 + PMTU, dma_len=2 * PMTU), expect_ack(P + 13, msn=5), expect_sack(P + 13, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0, rtx=1)),
 
     # ONLY longer than PMTU: NAK Invalid Request, QP to ERROR
     step(make_write(P + 14, payload_len=PMTU + 4), expect_nak(1, psn=(P + 14) % 2**24, msn=5), wait=NEW_QP),
@@ -532,32 +552,51 @@ steps = [
     step(make_write(P + 6, opcode=WRITE_ONLY_IMM, payload_len=0, rqmsn=4, imm=0xe0000004), expect_ack(P + 6, msn=7), expect_sack(P + 6, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),  # two zero-length ONLY_IMM back to back
     step(make_write(P + 7, opcode=WRITE_ONLY_IMM, payload_len=0, rqmsn=5, imm=0xe0000005), expect_ack(P + 7, msn=8), expect_sack(P + 7, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),
     step(make_write(P + 8, opcode=WRITE_ONLY_IMM, seed=0x81, rqmsn=6, imm=0xe0000006), expect_ack(P + 8, msn=9), expect_sack(P + 8, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0), wait=NEW_QP),  # row +0x200: a WriteIMM with data after them still needs its own completion
-    # --- isolation between QP A and QP B (two QPs in ./test). ./test must print ImmDt 0xa0000001 with QPN of A and
-    # 0xb0000001 with QPN of B; memory A rows +0x000..+0x0c0 (seeds a1, a2, a3, a4), memory B rows +0x000..+0x0c0 (b1..b4) ---
-    step(make_write(P, seed=0xa1), expect_ack(P, msn=1, dest_qp=REMOTE_QPN_A), expect_sack(P, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0, dest_qp=REMOTE_QPN_A)),  # A in order
-    step(make_write_b(PB, seed=0xb1), expect_ack(PB, msn=1, dest_qp=REMOTE_QPN_B), expect_sack(PB, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0, dest_qp=REMOTE_QPN_B)),  # B in order: its own PSN space and MSN
-    step(make_write(P + 2, seed=0xa3), expect_sack(P, ack_psn_offset=2, sack_offset=0, sack_bitmap=0x5, ooo_count=1, dest_qp=REMOTE_QPN_A)),  # hole on A: SACK only
-    step(make_write_b(PB + 1, seed=0xb2), expect_ack(PB + 1, msn=2, dest_qp=REMOTE_QPN_B), expect_sack(PB + 1, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0, dest_qp=REMOTE_QPN_B)),  # B not affected by the hole on A
-    step(make_write(P + 1, seed=0xa2), expect_ack(P + 2, msn=3, dest_qp=REMOTE_QPN_A), expect_sack(P + 2, ack_psn_offset=-1, sack_offset=0, sack_bitmap=0x1, ooo_count=0, dest_qp=REMOTE_QPN_A)),  # A closes its hole
-    step(make_write(P + 3, opcode=WRITE_ONLY_IMM, seed=0xa4, rqmsn=1, imm=0xa0000001), expect_ack(P + 3, msn=4, dest_qp=REMOTE_QPN_A), expect_sack(P + 3, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0, dest_qp=REMOTE_QPN_A)),  # WriteIMM on A: RQMSN starts at 1
-    step(make_write_b(PB + 2, opcode=WRITE_ONLY_IMM, seed=0xb3, rqmsn=1, imm=0xb0000001), expect_ack(PB + 2, msn=3, dest_qp=REMOTE_QPN_B), expect_sack(PB + 2, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0, dest_qp=REMOTE_QPN_B)),  # WriteIMM on B: RQMSN also starts at 1
-    step(make_write(P + 4, r_key=config.R_KEY_B), expect_nak(2, psn=(P + 4) % 2**24, msn=4, dest_qp=REMOTE_QPN_A)),  # R_Key of B on A: NAK Remote Access, A to ERROR
-    step(make_write(P + 5)),  # A in ERROR: no reply
-    step(make_write_b(PB + 3, seed=0xb4), expect_ack(PB + 3, msn=4, dest_qp=REMOTE_QPN_B), expect_sack(PB + 3, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0, dest_qp=REMOTE_QPN_B)),  # B still works
-    step(make_write_b(PB + 4, va=config.VADDR_BASE), expect_nak(2, psn=(PB + 4) % 2**24, msn=4, dest_qp=REMOTE_QPN_B), wait=NEW_QP),  # address in A's region with B's R_Key: NAK Remote Access on B
 ]
+
+# isolation between QP A and QP B: B's PSN space starts at PB
+if N_QPS >= 2:
+    PB = FIRST_PSN[1]
+    steps += [
+        # --- isolation between QP A and QP B (needs N_QPS >= 2). ./test must print ImmDt 0xa0000001 with QPN of A and
+        # 0xb0000001 with QPN of B; memory A rows +0x000..+0x0c0 (seeds a1, a2, a3, a4), memory B rows +0x000..+0x0c0 (b1..b4) ---
+        step(make_write(P, seed=0xa1), expect_ack(P, msn=1), expect_sack(P, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),  # A in order
+        step(make_write(PB, qp=1, seed=0xb1), expect_ack(PB, msn=1), expect_sack(PB, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),  # B in order: its own PSN space and MSN
+        step(make_write(P + 2, seed=0xa3), expect_sack(P, ack_psn_offset=2, sack_offset=0, sack_bitmap=0x5, ooo_count=1)),  # hole on A: SACK only
+        step(make_write(PB + 1, qp=1, seed=0xb2), expect_ack(PB + 1, msn=2), expect_sack(PB + 1, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),  # B not affected by the hole on A
+        step(make_write(P + 1, seed=0xa2), expect_ack(P + 2, msn=3), expect_sack(P + 2, ack_psn_offset=-1, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),  # A closes its hole
+        step(make_write(P + 3, opcode=WRITE_ONLY_IMM, seed=0xa4, rqmsn=1, imm=0xa0000001), expect_ack(P + 3, msn=4), expect_sack(P + 3, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),  # WriteIMM on A: RQMSN starts at 1
+        step(make_write(PB + 2, qp=1, opcode=WRITE_ONLY_IMM, seed=0xb3, rqmsn=1, imm=0xb0000001), expect_ack(PB + 2, msn=3), expect_sack(PB + 2, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),  # WriteIMM on B: RQMSN also starts at 1
+        step(make_write(P + 4, r_key=R_KEY[1]), expect_nak(2, psn=(P + 4) % 2**24, msn=4)),  # R_Key of B on A: NAK Remote Access, A to ERROR
+        step(make_write(P + 5)),  # A in ERROR: no reply
+        step(make_write(PB + 3, qp=1, seed=0xb4), expect_ack(PB + 3, msn=4), expect_sack(PB + 3, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),  # B still works
+        step(make_write(PB + 4, qp=1, va=VADDR_BASE[0]), expect_nak(2, psn=(PB + 4) % 2**24, msn=4), wait=NEW_QP),  # address in A's region with B's R_Key: NAK Remote Access on B
+    ]
+
+# every QP in turn, 3 rounds (needs N_QPS >= 2): each keeps its own PSN space and MSN, and in the last round its own
+# RQMSN (WriteIMM with RQMSN 1). ./test must print one ImmDt 0xc0000i02 per QP, with QPN of QP i, and memory rows
+# +0x000, +0x040, +0x080 of each QP with seeds 0xi0, 0xi1, 0xi2 (i = 1 for A, 2 for B, ...)
+if N_QPS >= 2:
+    for k in range(3):
+        for i in range(N_QPS):
+            last_round = k == 2
+            steps.append(step(
+                make_write(FIRST_PSN[i] + k, qp=i, seed=((i + 1) << 4) | k,
+                           opcode=WRITE_ONLY_IMM if last_round else WRITE_ONLY,
+                           rqmsn=1 if last_round else 0, imm=0xc0000000 | ((i + 1) << 8) | k if last_round else 0),
+                expect_ack(FIRST_PSN[i] + k, msn=k + 1),
+                expect_sack(FIRST_PSN[i] + k, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0),
+                wait=NEW_QP if (last_round and i == N_QPS - 1) else 0))
 
 CANARY = 0xEE  # CANARY of ./test
 
 
-def expected_memory(steps, qpn=None, vaddr_base=None, first_psn=None):
-    """Memory of one QP of ./test (A by default) at the end of each QP run (a run ends with a step that waits NEW_QP,
+def expected_memory(steps, qp=0):
+    """Memory of QP qp of ./test (0 = A, 1 = B, ...) at the end of each QP run (a run ends with a step that waits NEW_QP,
     then ./test refills the memory). A packet is written when its QP is not in ERROR, no NAK / NACK is expected for it,
     its opcode is an MRC Write, its QPN is this QP's and its PSN is new (not a duplicate, not behind the window).
-    Only packets sent to this QP change its state: a NAK on the other QP does not put this one in ERROR."""
-    qpn = config.FPGA_QPN if qpn is None else qpn
-    vaddr_base = config.VADDR_BASE if vaddr_base is None else vaddr_base
-    first_psn = config.FIRST_PSN if first_psn is None else first_psn
+    Only packets sent to this QP change its state: a NAK on another QP does not put this one in ERROR."""
+    qpn, vaddr_base, first_psn = FPGA_QPN[qp], VADDR_BASE[qp], FIRST_PSN[qp]
     runs = []
     mem = bytearray([CANARY]) * MEM_SIZE
     received = set()
@@ -586,26 +625,28 @@ def expected_memory(steps, qpn=None, vaddr_base=None, first_psn=None):
     return runs
 
 
-def dump_memory(mem, path, vaddr_base=None):
+def dump_memory(mem, path, qp=0):
     """Rows that are not all canary, in the format of ./test"""
-    vaddr_base = config.VADDR_BASE if vaddr_base is None else vaddr_base
     with open(path, "w") as f:
         for row in range(0, len(mem), 16):
             chunk = mem[row:row + 16]
             if chunk.count(CANARY) == len(chunk):
                 continue
-            f.write(f"mem +0x{row:06x} (vaddr 0x{vaddr_base + row:x}): {' '.join(f'{b:02x}' for b in chunk)}\n")
+            f.write(f"mem +0x{row:06x} (vaddr 0x{VADDR_BASE[qp] + row:x}): {' '.join(f'{b:02x}' for b in chunk)}\n")
 
 
 def print_expected_memory(steps):
     print(f"\nExpected memory ({MEM_SIZE} bytes, CRC32 as printed by ./test at each QP reset):")
-    mems_a = expected_memory(steps)
-    mems_b = expected_memory(steps, config.FPGA_QPN_B, config.VADDR_BASE_B, config.FIRST_PSN_B)
-    for i, (mem_a, mem_b) in enumerate(zip(mems_a, mems_b), start=1):
-        path_a, path_b = f"expected_mem_run{i}.txt", f"expected_mem_B_run{i}.txt"
-        dump_memory(mem_a, path_a)
-        dump_memory(mem_b, path_b, config.VADDR_BASE_B)
-        print(f"  run {i:2d}:  A CRC32 0x{zlib.crc32(mem_a):08x}  B CRC32 0x{zlib.crc32(mem_b):08x}  ({path_a}, {path_b})")
+    mems = [expected_memory(steps, qp) for qp in range(N_QPS)]  # mems[qp][run]
+    for run_i in range(len(mems[0])):
+        crcs, paths = [], []
+        for qp in range(N_QPS):
+            path = f"expected_mem_{QP_NAMES[qp]}_run{run_i + 1}.txt"
+            dump_memory(mems[qp][run_i], path, qp)
+            crcs.append(f"{QP_NAMES[qp]} CRC32 0x{zlib.crc32(mems[qp][run_i]):08x}")
+            #paths.append(path)
+        #print(f"  run {run_i + 1:2d}:  {'  '.join(crcs)}  ({', '.join(paths)})")
+        print(f"  run {run_i + 1:2d}:  {'  '.join(crcs)}")
 
 
 if __name__ == "__main__":

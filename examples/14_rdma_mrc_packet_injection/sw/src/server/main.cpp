@@ -24,7 +24,7 @@
  * SOFTWARE.
  */
 
-// FPGA side of the MRC Python test: sets up two QPs (A and B), prints the command for the requestor host,
+// FPGA side of the MRC Python test: sets up N_QPS QPs (A, B, C, ...), prints the command for the requestor host,
 // then prints every packet counter change, WriteIMM completion and memory change.
 
 #include <iostream>
@@ -51,8 +51,9 @@ static const uint16_t RECVS   = 32;     // receive WQEs per QP: each WriteIMM co
 static const unsigned IDLE_MS = 2000;   // this long without packets after a test run: reset the QPs and print the command again
 static const time_t   MAX_IDLE_S = 120; // the program stops by itself after this many seconds without packets
 static const char    *TEST_CMD = "python3 requestor.py"; // command run on the requestor host, the QP values are appended
-static const int      N_QPS = 2;        // QP A and QP B on this vFPGA: QPN = vfid << PID_BITS | ctid
-static const char     QP_NAME[N_QPS] = {'A', 'B'};
+static const int      N_QPS = 5;        // QPs A, B, C, ... on this vFPGA: QPN = vfid << PID_BITS | ctid (N_QPS in requestor.py)
+
+static char qp_name(int i) { return 'A' + i; } // same names as QP_NAMES in requestor.py
 
 // One Coyote thread = one QP, with its own memory region (remote Writes land here) and local region
 struct TestQp {
@@ -105,11 +106,6 @@ int main(int argc, char *argv[]) {
         q.thread = std::make_unique<coyote::cThread>(DEFAULT_VFPGA_ID, getpid());
         q.qp = q.thread->getQpair();
 
-        // if (i > 0) {
-        //     q.qp->local.rkey ^= 0x5A5A5A5A * i;
-        //     q.qp->local.psn = (q.qp->local.psn + 0x400000 * i) & 0xFFFFFF;
-        // }
-
         // Memory region: where remote Writes land. remote = true makes it qp->local.vaddr / size
         q.mem = (uint8_t *) q.thread->getMem({coyote::CoyoteAllocType::HPF, mem_size, true});
         // Local region: where the FPGA's own Writes read from. remote = false leaves qp->local alone
@@ -120,25 +116,13 @@ int main(int argc, char *argv[]) {
         }
         memset(q.tx, 0, TX_SIZE);
 
-        // The peer is the test host: replies of QP A go to its QPN 0x100, of QP B to 0x101 (BTH dest_qp of ACK/SACK/NACK)
+        // The peer is the test host: replies of QP i go to its QPN 0x100 + i (A to 0x100, B to 0x101, ...) (BTH dest_qp of ACK/SACK/NACK)
         q.qp->remote.ip_addr = ntohl(inet_addr(peer_ip.c_str()));
         for (int k = 0; k < 32; k += 8) q.qp->remote.uintToGid(k, q.qp->remote.ip_addr);
         q.qp->remote.qpn   = 0x100 + i;
         q.qp->remote.psn   = 0;
         q.qp->remote.rkey  = 0;
         q.qp->remote.vaddr = nullptr;
-    }
-    // R_Keys are random: if two QPs drew the same one, a Write with the R_Key of one QP would be accepted by the other
-    // (the isolation steps of requestor.py expect a NAK). Change the later QP's key until it is unique; it is
-    // registered by reset_qps below and printed in the command, so the requestor uses the new value
-    for (int i = 1; i < N_QPS; i++) {
-        for (int j = 0; j < i; j++) {
-            if (qps[i].qp->local.rkey != qps[j].qp->local.rkey) continue;
-            printf("QP %c drew the same R_Key as QP %c (0x%x): using 0x%x instead\n", QP_NAME[i], QP_NAME[j],
-                   qps[i].qp->local.rkey, qps[i].qp->local.rkey + 1);
-            qps[i].qp->local.rkey++;
-            j = -1; // check the new key against every earlier QP again
-        }
     }
     qps[0].thread->doArpLookup(qps[0].qp->remote.ip_addr); // the FPGA's ARP table is shared by all QPs
 
@@ -152,17 +136,21 @@ int main(int argc, char *argv[]) {
         while (qps[0].thread->getCSR(0) >> 63) {}                    // drop WriteIMM completions of the previous run
         for (TestQp &q : qps) q.thread->postRecv(RECVS);
     };
-    std::vector<std::vector<uint32_t>> run_crcs; // memory CRC32 of QP A and QP B for each finished run, run i at index i-1
+    std::vector<std::vector<uint32_t>> crcs; // crcs[run][qp]: memory CRC32 of each QP at the end of each run
     auto print_cmd = [&]() {
-        printf("Runs done so far:%s\n", run_crcs.empty() ? " none" : "");
-        for (size_t r = 0; r < run_crcs.size(); r++) {
-            printf("  run %2zu:", r + 1);
-            for (int i = 0; i < N_QPS; i++) printf("  %c CRC32 0x%08x", QP_NAME[i], run_crcs[r][i]);
+        if (!crcs.empty()) {
+            printf("Memory CRC32 of every run so far (same format as the expected ones printed by requestor.py):\n");
+            for (size_t r = 0; r < crcs.size(); r++) {
+                printf("  run %2zu:", r + 1);
+                for (int i = 0; i < N_QPS; i++) printf("  %c CRC32 0x%08x", qp_name(i), crcs[r][i]);
+                printf("\n");
+            }
             printf("\n");
         }
         printf("Waiting for packets (Ctrl+C to stop). Run this on the requestor host:\n```bash\n%s", TEST_CMD);
         for (int i = 0; i < N_QPS; i++) {
-            const char *sfx = (i == 0) ? "" : "_B";
+            char sfx[3];  // FIRST_PSN_A=..., FIRST_PSN_B=..., as requestor.py reads them
+            snprintf(sfx, sizeof(sfx), "_%c", qp_name(i));
             printf(" FPGA_QPN%s=0x%x FIRST_PSN%s=0x%x VADDR_BASE%s=0x%lx R_KEY%s=0x%x", sfx, qps[i].qp->local.qpn,
                    sfx, qps[i].qp->local.psn, sfx, (uint64_t) qps[i].mem, sfx, qps[i].qp->local.rkey);
         }
@@ -178,7 +166,7 @@ int main(int argc, char *argv[]) {
 
     for (int i = 0; i < N_QPS; i++) {
         printf("QP %c: QPN 0x%x, memory region %u bytes at %p (key 0x%x), local region %u bytes at %p, replies to QPN 0x%x\n",
-               QP_NAME[i], qps[i].qp->local.qpn, mem_size, (void *) qps[i].mem, qps[i].qp->local.rkey, TX_SIZE,
+               qp_name(i), qps[i].qp->local.qpn, mem_size, (void *) qps[i].mem, qps[i].qp->local.rkey, TX_SIZE,
                (void *) qps[i].tx, qps[i].qp->remote.qpn);
     }
     printf("Memory filled with 0x%02x, %u receive WQEs per QP, one reposted after every WriteIMM\n\n", CANARY, RECVS);
@@ -207,7 +195,7 @@ int main(int argc, char *argv[]) {
         }
         bool event = false;
 
-        // WriteIMM completions (vFPGA register 0, shared by both QPs): bit 63 valid, bits 47:32 QPN, bits 31:0 ImmDt.
+        // WriteIMM completions (vFPGA register 0, shared by all QPs): bit 63 valid, bits 47:32 QPN, bits 31:0 ImmDt.
         // Each read pops one; the new receive WQE is posted on the QP the completion belongs to
         for (uint64_t c = qps[0].thread->getCSR(0); c >> 63; c = qps[0].thread->getCSR(0)) {
             uint32_t qpn = (c >> 32) & 0xFFFF;
@@ -215,7 +203,7 @@ int main(int argc, char *argv[]) {
             for (int i = 0; i < N_QPS; i++) {
                 if (qps[i].qp->local.qpn != qpn) continue;
                 qps[i].thread->postRecv(1);
-                name = QP_NAME[i];
+                name = qp_name(i);
             }
             printf("WriteIMM completed: QP %c (QPN 0x%x), ImmDt 0x%08lx\n", name, qpn, c & 0xFFFFFFFF);
             event = true;
@@ -239,7 +227,7 @@ int main(int argc, char *argv[]) {
             for (unsigned int row = 0; row < mem_size; row += 16) {
                 unsigned int n = std::min(16u, mem_size - row);
                 if (memcmp(q.mem + row, q.seen.data() + row, n) == 0) continue;
-                printf("%c mem +0x%06x (vaddr 0x%lx):", QP_NAME[i], row, (uint64_t) q.mem + row);
+                printf("%c mem +0x%06x (vaddr 0x%lx):", qp_name(i), row, (uint64_t) q.mem + row);
                 for (unsigned int k = 0; k < n; k++) printf(" %02x", q.mem[row + k]);
                 printf("\n");
                 memcpy(q.seen.data() + row, q.mem + row, n);
@@ -256,15 +244,15 @@ int main(int argc, char *argv[]) {
         }
         if (busy && idle_ms >= IDLE_MS) { // the test run is over
             run++;
-            run_crcs.emplace_back();
+            printf("\n");
+            crcs.emplace_back();
             for (int i = 0; i < N_QPS; i++) {
-                run_crcs.back().push_back(crc32(qps[i].mem, mem_size));
-                printf("%sRun %u done: memory %c CRC32 0x%08x (%u bytes)\n", i == 0 ? "\n" : "", run, QP_NAME[i],
-                       run_crcs.back()[i], mem_size);
+                crcs.back().push_back(crc32(qps[i].mem, mem_size));
+                printf("Run %u done: memory %c CRC32 0x%08x (%u bytes)\n", run, qp_name(i), crcs.back()[i], mem_size);
             }
             reset_qps();
             for (TestQp &q : qps) std::fill(q.seen.begin(), q.seen.end(), CANARY);
-            printf("\nNo packet for %u ms: QPs reset, memory refilled with 0x%02x\n", IDLE_MS, CANARY);
+            printf("\nNo packet for %u ms: QPs reset, memory refilled with 0x%02x\n\n", IDLE_MS, CANARY);
             print_cmd();
             busy = false;
         }
