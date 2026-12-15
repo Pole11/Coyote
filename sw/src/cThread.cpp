@@ -32,6 +32,7 @@
 #include <random>
 #include <fstream>
 #include <iostream>
+#include <unistd.h>
 
 #include <fcntl.h>
 #include <netdb.h>
@@ -122,7 +123,8 @@ static unsigned seed = std::chrono::system_clock::now().time_since_epoch().count
 
 cThread::cThread(int32_t vfid, pid_t hpid, uint32_t device, std::function<void(int)> uisr):
   hpid(hpid), vfid(vfid),
-  vlock(boost::interprocess::open_or_create, ("mutex_dev_" + std::to_string(device) + "_vfpa_" + std::to_string(vfid)).c_str()),
+  //vlock(boost::interprocess::open_or_create, ("mutex_dev_" + std::to_string(device) + "_vfpa_" + std::to_string(vfid)).c_str()),
+  vlock(boost::interprocess::open_or_create, ("mutex_dev_" + std::to_string(device) + "_vfpa_" + std::to_string(vfid) + "_uid_" + std::to_string(getuid())).c_str()),
   additional_state(nullptr) {
 	DBG1("cThread: opening vFPGA " << vfid << ", hpid " << hpid);
 
