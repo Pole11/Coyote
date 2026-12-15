@@ -465,9 +465,14 @@ void cThread::invoke(CoyoteOper oper, tcpSg sg, bool last) {
     ASSERT("Networking not implemented in simulation target!")
 }
 
-uint32_t cThread::checkErrors() const {
+uint32_t cThread::checkCompletedErr() const {
     ASSERT("Networking not implemented in simulation target!")
     return 0;
+}
+
+bool cThread::isQpInError() const {
+    ASSERT("Networking not implemented in simulation target!")
+    return false;
 }
 
 uint32_t cThread::checkCompleted(CoyoteOper oper) const {

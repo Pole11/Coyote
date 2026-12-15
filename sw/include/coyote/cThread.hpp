@@ -359,7 +359,18 @@ protected:
 	 * @return Cumulative number of RDMA completions in error of this thread since the last clearCompleted() call
 	 * @note Needs the AVX configuration interface (fcnfg.en_avx): throws otherwise
 	 */
-	uint32_t checkErrors() const;
+	uint32_t checkCompletedErr() const;
+
+	/**
+	 * @brief Tells whether the QP of this thread is in ERROR
+	 *
+	 * The QP enters ERROR when the responder rejects a request with a NAK (Invalid Request, Remote Access, Remote Operational
+	 * Error) or when a request of the requestor fails for good. It then drops every packet until it is set up again with
+	 * writeQpContext(), which makes this false again
+	 *
+	 * @note Needs the AVX configuration interface (fcnfg.en_avx): throws otherwise
+	 */
+	bool isQpInError() const;
 
 	/**
 	 * @brief Clears all the completion counters (for all operations)

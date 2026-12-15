@@ -501,8 +501,18 @@ steps = [
     step(make_write(PA + 1, dma_len=65, ecn=3), expect_nak(1, psn=(PA + 1) % 2**24, msn=1)),
     step(make_write(PA + 3), wait=NEW_QP),  # QP in ERROR: no reply
 
-    # R_Key violation (Table 6-14): NAK Remote Access Error, QP to ERROR
-    step(make_write(PA, r_key=R_KEY[0] ^ 0xFFFF), expect_nak(2, psn=PA % 2**24, msn=0), wait=NEW_QP),
+    # R_Key violation (Table 6-14): NAK Remote Access Error, QP to ERROR. ERROR is sticky: every packet after it is dropped
+    # silently (no ACK, SACK, NACK or second NAK), nothing is written and no ImmDt is released, until ./test sets the QP up again
+    step(make_write(PA, seed=0x0E), expect_ack(PA, msn=1), expect_sack(PA, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),
+    step(make_write(PA + 1, r_key=R_KEY[0] ^ 0xFFFF), expect_nak(2, psn=(P + 1) % 2**24, msn=1)),
+    step(make_write(PA + 1)),                                                  # same PSN, right key
+    step(make_write(PA + 2)),                                                  # next in order
+    step(make_write(PA)),                                                      # duplicate: re-ACKed if the QP were in RTS
+    step(make_write(PA + 1000)),                                               # out of window: NACK 0x0B in RTS
+    step(make_write(PA + 3, dscp=10)),                                         # trimmed: NACK 0x01 in RTS
+    step(make_write(PA + 4, ecn=3, rtx=True)),                                 # CE + rtx: SACK in RTS
+    step(make_write(PA + 5, opcode=WRITE_ONLY_IMM, rqmsn=1, imm=0xdead0001)),  # ./test must not print ImmDt 0xdead0001
+    step(make_write(PA + 6, r_key=R_KEY[0] ^ 0xFFFF), wait=NEW_QP),            # a second error: no second NAK
 
     # memory region bounds: the last 64 bytes are accepted, a Write across the end or below the start is not
     step(make_write(PA, va=VADDR_BASE[0] + MEM_SIZE - 64), expect_ack(PA, msn=1), expect_sack(PA, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),

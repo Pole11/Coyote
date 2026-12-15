@@ -91,7 +91,7 @@ its own and its replies are checked before the next one; `-b` sends each scenari
 
 Every Write the FPGA sends: opcode, PSN, `a = 1`, rtx, IP TOS (ECT(0)), pad, RETH (va, rkey, DMA length) and the payload
 against the source buffer; then the RDMA WRITE/READ completions of the C++ program and how many of them are in error
-(`cThread::checkErrors()`), and, after an error, that the QP is in ERROR (no PROBE answered, a new WRITE not sent but
+(`cThread::checkCompletedErr()`), and, after an error, that the QP is in ERROR (no PROBE answered, a new WRITE not sent but
 completed in error at once). When a QP goes to ERROR, the failing work request and every outstanding one complete in error
 ("flushed"): they are counted by `checkCompleted()` too, so the host is never left waiting. The test answers at once, since the Local ACK Timeout of the FPGA is 1 ms.
 That every packet carries METH + RETH is checked only by the `format` scenario, the others print it as info.

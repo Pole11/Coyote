@@ -1074,13 +1074,22 @@ uint32_t cThread::checkCompleted(CoyoteOper coper) const {
     }
 }
 
-uint32_t cThread::checkErrors() const {
-    DBG1("cThread: Called checkErrors");
+uint32_t cThread::checkCompletedErr() const {
+    DBG1("cThread: Called checkCompletedErr");
     #ifdef EN_AVX
     if (fcnfg.en_avx)
         return _mm256_extract_epi32(cnfg_reg_avx[static_cast<uint32_t>(CnfgAvxRegs::STAT_DMA_REG) + ctid], 4);
     #endif
-    throw std::runtime_error("checkErrors() needs the AVX configuration interface");
+    throw std::runtime_error("checkCompletedErr() needs the AVX configuration interface");
+}
+
+bool cThread::isQpInError() const {
+    DBG1("cThread: Called isQpInError");
+    #ifdef EN_AVX
+    if (fcnfg.en_avx)
+        return _mm256_extract_epi32(cnfg_reg_avx[static_cast<uint32_t>(CnfgAvxRegs::STAT_DMA_REG) + ctid], 5) & 1;
+    #endif
+    throw std::runtime_error("isQpInError() needs the AVX configuration interface");
 }
 
 void cThread::clearCompleted() {

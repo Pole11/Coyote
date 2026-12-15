@@ -66,6 +66,7 @@ struct TestQp {
     uint8_t *mem;
     uint8_t *tx;
     std::vector<uint8_t> seen; // memory as it was when last printed
+    bool error = false;        // the FPGA reported this QP in ERROR during the current run
 };
 
 // Number after "<label>" in /sys/kernel/coyote_sysfs_0/<file>, 0 if not found
@@ -144,17 +145,23 @@ int main(int argc, char *argv[]) {
             q.thread->writeQpContext(coyote::DEF_PORT);              // QP context; memory region and local region = mem
             q.thread->setLocalMemRegion((uint64_t) q.tx, TX_SIZE);   // local region = tx, so the two are separate
         }
+        for (TestQp &q : qps) {                                      // the setup takes the QP out of ERROR: wait until the
+            for (int k = 0; k < 1000 && q.thread->isQpInError(); k++) // FPGA reports it (a few microseconds), at most 10 ms
+                usleep(10);
+            q.error = false;
+        }
         while (qps[0].thread->getCSR(0) >> 63) {}                    // drop WriteIMM completions of the previous run
         for (TestQp &q : qps) q.thread->postRecv(RECVS);
     };
     std::vector<std::vector<uint32_t>> crcs; // crcs[run][qp]: memory CRC32 of each QP at the end of each run
+    std::vector<std::string> errs;           // errs[run]: QPs that were in ERROR in that run ("" if none)
     auto print_cmd = [&]() {
         if (!crcs.empty()) {
             printf("Memory CRC32 of every run so far (same format as the expected ones printed by requestor.py):\n");
             for (size_t r = 0; r < crcs.size(); r++) {
                 printf("  run %2zu:", r + 1);
                 for (int i = 0; i < N_QPS; i++) printf("  %s CRC32 0x%08x", qp_name(i).c_str(), crcs[r][i]);
-                printf("\n");
+                printf("  QPs in ERROR:%s\n", errs[r].empty() ? " none" : errs[r].c_str());
             }
             printf("\n");
         }
@@ -220,6 +227,15 @@ int main(int argc, char *argv[]) {
             event = true;
         }
 
+        // QP state (one bit per QP in the FPGA, set by the QP state events of the RoCE stack)
+        for (int i = 0; i < N_QPS; i++) {
+            if (qps[i].error || !qps[i].thread->isQpInError()) continue;
+            qps[i].error = true;
+            printf("QP %s (QPN 0x%x) entered ERROR: it drops every packet until the next reset\n", qp_name(i).c_str(),
+                   qps[i].qp->local.qpn);
+            event = true;
+        }
+
         unsigned long new_rx   = sysfs("cyt_attr_nstats", "IBV RX pkgs: ");
         unsigned long new_sent = sysfs("cyt_attr_nstats", "IBV TX pkgs: ");
         unsigned long new_drop = sysfs("cyt_attr_nstats", "PSN drop cnt: ");
@@ -256,9 +272,12 @@ int main(int argc, char *argv[]) {
             run++;
             printf("\n");
             crcs.emplace_back();
+            errs.emplace_back();
             for (int i = 0; i < N_QPS; i++) {
                 crcs.back().push_back(crc32(qps[i].mem, mem_size));
-                printf("Run %u done: memory %s CRC32 0x%08x (%u bytes)\n", run, qp_name(i).c_str(), crcs.back()[i], mem_size);
+                printf("Run %u done: memory %s CRC32 0x%08x (%u bytes)%s\n", run, qp_name(i).c_str(), crcs.back()[i], mem_size,
+                       qps[i].error ? ", QP in ERROR" : "");
+                if (qps[i].error) errs.back() += " " + qp_name(i);
             }
             reset_qps();
             for (TestQp &q : qps) std::fill(q.seen.begin(), q.seen.end(), CANARY);

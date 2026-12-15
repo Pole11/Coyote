@@ -136,14 +136,49 @@ assign m_rdma_imm.data.imm   = imm_meta_data[16+:32];
 assign m_rdma_imm.data.last  = imm_meta_data[48];
 assign m_rdma_imm.data.rsrvd = 0;
 
+metaIntf #(.STYPE(ack_t)) flow_ack (.aclk(nclk), .aresetn(nresetn));
+
 rdma_flow inst_rdma_flow (
     .aclk(nclk),
     .aresetn(nresetn),
     .s_req(s_rdma_sq),
     .m_req(rdma_sq),
     .s_ack(rdma_ack),
-    .m_ack(m_rdma_ack)
+    .m_ack(flow_ack)
 );
+
+// QP state events of the HLS state_table: qpStateEvent = {error, qpn} (first field in the low bits), qpn = {vfid, pid}.
+// Sent to the host on the ACK path as an entry with opcode RC_QP_STATE, rsrvd[0] = 1 entered ERROR / 0 set up again.
+// They join after rdma_flow: they are not completions, so they must not move its outstanding-request pointers
+logic [23:0] qp_state_data;
+metaIntf #(.STYPE(ack_t)) qp_state (.aclk(nclk), .aresetn(nresetn));
+
+assign qp_state.data.opcode = RC_QP_STATE;
+assign qp_state.data.strm   = 0;
+assign qp_state.data.remote = 1'b1;
+assign qp_state.data.host   = 1'b1;
+assign qp_state.data.dest   = 0;
+assign qp_state.data.pid    = qp_state_data[0+:PID_BITS];
+assign qp_state.data.vfid   = qp_state_data[PID_BITS+:DEST_BITS];
+assign qp_state.data.rsrvd  = {{($bits(qp_state.data.rsrvd)-1){1'b0}}, qp_state_data[16]};
+
+// one output for both: a state event goes first; the chosen source is kept until the output takes it (AXI-Stream: data
+// must not change while valid and not ready)
+logic hold, hold_qp, sel_qp;
+assign sel_qp = hold ? hold_qp : qp_state.valid;
+
+always_ff @(posedge nclk) begin
+    if (nresetn == 1'b0)
+        hold <= 1'b0;
+    else
+        hold <= m_rdma_ack.valid && !m_rdma_ack.ready;
+    hold_qp <= sel_qp;
+end
+
+assign m_rdma_ack.valid = sel_qp ? qp_state.valid : flow_ack.valid;
+assign m_rdma_ack.data  = sel_qp ? qp_state.data  : flow_ack.data;
+assign qp_state.ready   = sel_qp && m_rdma_ack.ready;
+assign flow_ack.ready   = !sel_qp && m_rdma_ack.ready;
 
 ///////////////////////////////////////////////////////////////////////////
 //
@@ -457,6 +492,10 @@ rocev2_ip rocev2_inst(
     .m_axis_rx_imm_meta_TVALID(m_rdma_imm.valid),
     .m_axis_rx_imm_meta_TREADY(m_rdma_imm.ready),
     .m_axis_rx_imm_meta_TDATA(imm_meta_data),
+    // QP entered ERROR / was set up again
+    .m_axis_qp_state_TVALID(qp_state.valid),
+    .m_axis_qp_state_TREADY(qp_state.ready),
+    .m_axis_qp_state_TDATA(qp_state_data),
 
     // IP
     .local_ip_address({local_ip_address,local_ip_address,local_ip_address,local_ip_address}), //Use IPv4 addr
@@ -539,6 +578,10 @@ rocev2_ip rocev2_inst(
     .m_axis_rx_imm_meta_V_TVALID(m_rdma_imm.valid),
     .m_axis_rx_imm_meta_V_TREADY(m_rdma_imm.ready),
     .m_axis_rx_imm_meta_V_TDATA(imm_meta_data),
+    // QP entered ERROR / was set up again
+    .m_axis_qp_state_V_TVALID(qp_state.valid),
+    .m_axis_qp_state_V_TREADY(qp_state.ready),
+    .m_axis_qp_state_V_TDATA(qp_state_data),
     
     // IP
     .local_ip_address_V({local_ip_address,local_ip_address,local_ip_address,local_ip_address}), //Use IPv4 addr

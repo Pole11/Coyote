@@ -261,6 +261,11 @@ logic [31:0] a_data_out_rdma_err;
 logic [31:0] b_data_out_rdma_err;
 logic rdma_err_C;
 logic rdma_clear_err;
+
+// QP state events (opcode RC_QP_STATE, not completions): one bit per pid, 1 = the QP is in ERROR. Read in lane 5 of STAT_DMA_REG + pid
+logic qp_evt;
+logic [2**PID_BITS-1:0] qp_err;
+logic qp_err_rd;
 `endif
 
 `ifdef EN_TCP
@@ -786,13 +791,14 @@ always_ff @(posedge aclk) begin
   end 
 end
 
-assign axi_rdata_bram[AVX_DATA_BITS-1:160] = 0; 
+assign axi_rdata_bram[AVX_DATA_BITS-1:192] = 0; 
 assign axi_rdata_bram[63:0] = {b_data_out_wr, b_data_out_rd};
 `ifdef EN_RDMA
 assign axi_rdata_bram[64+:64] = {b_data_out_rdma_wr, b_data_out_rdma_rd};
 assign axi_rdata_bram[128+:32] = b_data_out_rdma_err;
+assign axi_rdata_bram[160+:32] = {31'b0, qp_err_rd};
 `else 
-assign axi_rdata_bram[64+:96] = 0;
+assign axi_rdata_bram[64+:128] = 0;
 `endif
 
 // ---------------------------------------------------------------------------------------- 
@@ -1149,10 +1155,22 @@ axis_data_fifo_req_128_used inst_sync_req_q (
 // 
 // CQ
 //
+// QP state events are taken here, before the completion queue: setting one bit needs no read-modify-write, so one can be taken
+// every cycle, and they never take a place in the queue or touch the completion counters
+assign qp_evt = s_rdma_done.data.opcode == RC_QP_STATE;
+
+always_ff @(posedge aclk) begin
+    if (aresetn == 1'b0)
+        qp_err <= 0;
+    else if (s_rdma_done.valid && qp_evt)
+        qp_err[s_rdma_done.data.pid] <= s_rdma_done.data.rsrvd[0];
+    qp_err_rd <= qp_err[axi_araddr[ADDR_LSB+:PID_BITS]]; // one cycle after the address, like the counters' BRAM outputs
+end
+
 queue_stream #(.QTYPE(ack_t), .QDEPTH(8)) inst_cmplt_rdma_q (
     .aclk(aclk), 
     .aresetn(aresetn), 
-    .val_snk (s_rdma_done.valid),
+    .val_snk (s_rdma_done.valid && !qp_evt),
     .rdy_snk (),
     .data_snk(s_rdma_done.data),
     .val_src (rdma_done.valid),

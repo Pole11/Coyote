@@ -273,6 +273,7 @@ package lynxTypes;
     localparam integer RC_RDMA_READ_RESP_LAST = 5'hF;
     localparam integer RC_RDMA_READ_RESP_ONLY = 5'h10;
     localparam integer RC_ACK = 5'h11;
+    localparam integer RC_QP_STATE = 5'h1F; // not an IB opcode: QP state event of roce_stack (rsrvd[0] = 1 entered ERROR, 0 set up again)
 
     localparam integer RDMA_ACK_BITS = 64;
     localparam integer RDMA_ACK_QPN_BITS = 10;
