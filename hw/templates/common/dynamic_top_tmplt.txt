@@ -75,6 +75,7 @@ module design_dynamic_top #(
     metaIntf.m                                  m_rdma_sq,
     metaIntf.s                                  s_rdma_cq,
     metaIntf.s                                  s_rdma_imm,
+    metaIntf.s                                  s_rdma_qp_state,
     metaIntf.s                                  s_rdma_rq_rd,
     metaIntf.s                                  s_rdma_rq_wr,
     AXI4S.s                                     s_axis_rdma,
@@ -699,6 +700,12 @@ module design_dynamic_top #(
 
     meta_decoupler inst_rdma_imm_decoupler (.decouple(decouple_uclk), .s_meta(rdma_imm_s3), .m_meta(rdma_imm_ul));
 
+    // QP state events: one slice, then to the region controllers (mmu_top, cnfg_slave). They stay in the shell, so no
+    // split to the vFPGAs, no uclk crossing and no decoupling
+    metaIntf #(.STYPE(qp_state_t)) rdma_qp_state_s0 ();
+
+    meta_reg_array #(.DATA_BITS($bits(qp_state_t)), .N_STAGES(N_REG_DYN_NET_S0)) inst_rdma_qp_state_slice_0 (.aclk(aclk), .aresetn(aresetn), .s_meta(s_rdma_qp_state), .m_meta(rdma_qp_state_s0));
+
 {% endif %}
 {% if cnfg.en_tcp %}
     // ================-----------------------------------------------------------------
@@ -1086,6 +1093,7 @@ module design_dynamic_top #(
         .m_rdma_qp_interface(rdma_qp_interface_s0),
         .m_rdma_conn_interface(rdma_conn_interface_s0),
         .s_rdma_cq(rdma_host_cq_s1),
+        .s_rdma_qp_state(rdma_qp_state_s0),
 {% endif %}
 {% if cnfg.en_tcp %}
         .m_open_port_cmd(open_port_cmd),

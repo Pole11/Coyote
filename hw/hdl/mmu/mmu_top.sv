@@ -109,6 +109,7 @@ module mmu_top #(
     metaIntf.m                          m_rdma_qp_interface,
     metaIntf.m                          m_rdma_conn_interface,
     metaIntf.s                          s_rdma_cq,
+    metaIntf.s                          s_rdma_qp_state,
 `endif
 
 `ifdef EN_TCP
@@ -239,6 +240,9 @@ end
 `ifdef EN_RDMA
     metaIntf #(.STYPE(rdma_qp_ctx_t)) rdma_qp_interface [N_REGIONS] (.*);
     metaIntf #(.STYPE(rdma_qp_conn_t)) rdma_conn_interface [N_REGIONS] (.*);
+    metaIntf #(.STYPE(qp_state_t)) rdma_qp_state [N_REGIONS] (.*);
+
+    rdma_qp_state_arbiter inst_rdma_qp_state_arbiter (.s_meta(s_rdma_qp_state), .m_meta(rdma_qp_state));
 `endif
 
 `ifdef EN_TCP
@@ -287,6 +291,7 @@ for(genvar i = 0; i < N_REGIONS; i++) begin
             .m_rdma_qp_interface(rdma_qp_interface[i]), //
             .m_rdma_conn_interface(rdma_conn_interface[i]), //
             .s_rdma_done(s_rdma_cq[i]), // 
+            .s_rdma_qp_state(rdma_qp_state[i]),
     `endif
     `ifdef EN_TCP
             .m_open_port_cmd(open_port_cmd[i]), //

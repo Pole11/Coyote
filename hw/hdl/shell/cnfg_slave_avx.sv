@@ -67,6 +67,7 @@ module cnfg_slave_avx #(
     metaIntf.m                  m_rdma_qp_interface,
     metaIntf.m                  m_rdma_conn_interface,
     metaIntf.s                  s_rdma_done,
+    metaIntf.s                  s_rdma_qp_state,
 `endif
 
     // TCP
@@ -262,9 +263,7 @@ logic [31:0] b_data_out_rdma_err;
 logic rdma_err_C;
 logic rdma_clear_err;
 
-// QP state events (opcode RC_QP_STATE, not completions): one bit per pid, 1 = the QP is in ERROR. Read in lane 5 of STAT_DMA_REG + pid
-logic qp_evt;
-logic [2**PID_BITS-1:0] qp_err;
+// QP in ERROR (s_rdma_qp_state), per pid: read in lane 5 of STAT_DMA_REG + pid
 logic qp_err_rd;
 `endif
 
@@ -1155,22 +1154,10 @@ axis_data_fifo_req_128_used inst_sync_req_q (
 // 
 // CQ
 //
-// QP state events are taken here, before the completion queue: setting one bit needs no read-modify-write, so one can be taken
-// every cycle, and they never take a place in the queue or touch the completion counters
-assign qp_evt = s_rdma_done.data.opcode == RC_QP_STATE;
-
-always_ff @(posedge aclk) begin
-    if (aresetn == 1'b0)
-        qp_err <= 0;
-    else if (s_rdma_done.valid && qp_evt)
-        qp_err[s_rdma_done.data.pid] <= s_rdma_done.data.rsrvd[0];
-    qp_err_rd <= qp_err[axi_araddr[ADDR_LSB+:PID_BITS]]; // one cycle after the address, like the counters' BRAM outputs
-end
-
 queue_stream #(.QTYPE(ack_t), .QDEPTH(8)) inst_cmplt_rdma_q (
     .aclk(aclk), 
     .aresetn(aresetn), 
-    .val_snk (s_rdma_done.valid && !qp_evt),
+    .val_snk (s_rdma_done.valid),
     .rdy_snk (),
     .data_snk(s_rdma_done.data),
     .val_src (rdma_done.valid),
@@ -1178,6 +1165,15 @@ queue_stream #(.QTYPE(ack_t), .QDEPTH(8)) inst_cmplt_rdma_q (
     .data_src(rdma_done.data)
 );
 assign s_rdma_done.ready = 1'b1;
+
+// QP state events: the address of the read selects the pid, the flag comes one cycle later, like the counters' BRAM outputs
+qp_state_flags inst_qp_state_flags (
+    .aclk(aclk),
+    .aresetn(aresetn),
+    .s_qp_state(s_rdma_qp_state),
+    .rd_pid(axi_araddr[ADDR_LSB+:PID_BITS]),
+    .rd_error(qp_err_rd)
+);
 
 assign rdma_done_rd.data = rdma_done.data;
 assign rdma_done_rd.valid = is_opcode_rd_resp(rdma_done.data.opcode) ? rdma_done.valid : 1'b0;

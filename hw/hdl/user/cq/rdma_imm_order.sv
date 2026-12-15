@@ -9,6 +9,8 @@ import lynxTypes::*;
  * sends their ImmDts on rdma_imm, with last = 1 on the final one of the group. The vFPGA forwards rq_wr to sq_wr, so
  * that request gets a write completion on cq_wr (LOCAL_WRITE, host = 0), in issue order. The n-th completion therefore
  * belongs to the n-th group of ImmDts: cnt counts the completions whose group has not been released yet.
+ * A group released by a zero-length Write (nodata = 1 on all its ImmDts) has no rq_wr request, so no completion: it leaves
+ * as soon as it is at the head of the queue, without using one.
  */
 module rdma_imm_order #(
     parameter integer QDEPTH = 32
@@ -32,7 +34,7 @@ assign cpl = s_cq_wr.valid && (s_cq_wr.data.opcode == LOCAL_WRITE) && !s_cq_wr.d
 
 logic [15:0] cnt;
 logic group_out;
-assign group_out = m_imm.valid && m_imm.ready && imm_q.data.last;
+assign group_out = m_imm.valid && m_imm.ready && imm_q.data.last && !imm_q.data.nodata;
 
 always_ff @(posedge aclk) begin
     if (aresetn == 1'b0)
@@ -41,8 +43,8 @@ always_ff @(posedge aclk) begin
         cnt <= cnt + cpl - group_out;
 end
 
-assign m_imm.valid = imm_q.valid && (cnt != 0);
+assign m_imm.valid = imm_q.valid && (cnt != 0 || imm_q.data.nodata);
 assign m_imm.data  = imm_q.data;
-assign imm_q.ready = m_imm.ready && (cnt != 0);
+assign imm_q.ready = m_imm.ready && (cnt != 0 || imm_q.data.nodata);
 
 endmodule

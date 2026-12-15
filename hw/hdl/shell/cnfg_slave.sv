@@ -67,6 +67,7 @@ module cnfg_slave #(
     metaIntf.m                  m_rdma_qp_interface,
     metaIntf.m                  m_rdma_conn_interface,
     metaIntf.s                  s_rdma_done,
+    metaIntf.s                  s_rdma_qp_state,
 `endif
 
 // TCP
@@ -1282,7 +1283,7 @@ axis_data_fifo_req_128_used inst_sync_req_q (
 queue_stream #(.QTYPE(ack_t), .QDEPTH(8)) inst_cmplt_rdma_q (
     .aclk(aclk), 
     .aresetn(aresetn), 
-    .val_snk (s_rdma_done.valid && s_rdma_done.data.opcode != RC_QP_STATE), // QP state events are not completions (read with AVX only)
+    .val_snk (s_rdma_done.valid),
     .rdy_snk (),
     .data_snk(s_rdma_done.data),
     .val_src (rdma_done.valid),
@@ -1290,6 +1291,7 @@ queue_stream #(.QTYPE(ack_t), .QDEPTH(8)) inst_cmplt_rdma_q (
     .data_src(rdma_done.data)
 );
 assign s_rdma_done.ready = 1'b1;
+assign s_rdma_qp_state.ready = 1'b1; // QP state events: read with the AVX interface only (cnfg_slave_avx)
 
 assign rdma_done_rd.data = rdma_done.data;
 assign rdma_done_rd.valid = is_opcode_rd_resp(rdma_done.data.opcode) ? rdma_done.valid : 1'b0;

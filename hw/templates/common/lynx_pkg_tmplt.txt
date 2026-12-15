@@ -273,7 +273,6 @@ package lynxTypes;
     localparam integer RC_RDMA_READ_RESP_LAST = 5'hF;
     localparam integer RC_RDMA_READ_RESP_ONLY = 5'h10;
     localparam integer RC_ACK = 5'h11;
-    localparam integer RC_QP_STATE = 5'h1F; // not an IB opcode: QP state event of roce_stack (rsrvd[0] = 1 entered ERROR, 0 set up again)
 
     localparam integer RDMA_ACK_BITS = 64;
     localparam integer RDMA_ACK_QPN_BITS = 10;
@@ -475,10 +474,18 @@ package lynxTypes;
     typedef struct packed {
         logic [31:0] imm;               // ImmDt
         logic last;                     // Last ImmDt released by its packet: it belongs to that packet's rq_wr request with last = 1
+        logic nodata;                   // Released by a zero-length Write: no rq_wr request, so no write completion comes for it
         logic [PID_BITS-1:0] pid;
         logic [DEST_BITS-1:0] vfid;
-        logic [64-32-1-PID_BITS-DEST_BITS-1:0] rsrvd;
+        logic [64-32-1-1-PID_BITS-DEST_BITS-1:0] rsrvd;
     } imm_t;
+
+    // QP state event of the MRC stack (state_table), for the host (cnfg_slave): a QP entered ERROR or was set up again
+    typedef struct packed {
+        logic error;                    // 1: the QP entered ERROR (it drops every packet), 0: it was set up again
+        logic [DEST_BITS-1:0] vfid;
+        logic [PID_BITS-1:0] pid;
+    } qp_state_t;
 
     typedef struct packed {
         logic [N_REGIONS_BITS-1:0] vfid;
