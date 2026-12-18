@@ -165,14 +165,14 @@ int main(int argc, char *argv[]) {
             }
             printf("\n");
         }
-        printf("Waiting for packets (Ctrl+C to stop). Run this on the requestor host:\n```bash\n%s VFPGA=%d N_QPS=%d", TEST_CMD, DEFAULT_VFPGA_ID, N_QPS);
+        printf("Waiting for packets (Ctrl+C to stop). Run this on the requestor host:\n```bash\n%s VFPGA=%d N_QPS=%d BURST=16", TEST_CMD, DEFAULT_VFPGA_ID, N_QPS);
         for (int i = 0; i < N_QPS; i++) {
             std::string name = qp_name(i);  // FIRST_PSN_V0_AA=..., FIRST_PSN_V0_AB=..., as requestor.py reads them
             const char *n = name.c_str();
             printf(" FPGA_QPN_%s=0x%x FIRST_PSN_%s=0x%x VADDR_BASE_%s=0x%lx R_KEY_%s=0x%x", n, qps[i].qp->local.qpn,
                    n, qps[i].qp->local.psn, n, (uint64_t) qps[i].mem, n, qps[i].qp->local.rkey);
         }
-        printf("\n```\n\n");
+        printf(" > log_requestor.txt && cat log_requestor.txt\n```\n\n");
         fflush(stdout);
     };
     reset_qps();
@@ -203,6 +203,10 @@ int main(int argc, char *argv[]) {
     bool busy = false;        // something arrived since the last print_cmd()
     auto last_packet = std::chrono::steady_clock::now(); // when the last thing arrived (wall clock, whatever the loop speed)
     unsigned int run = 0;     // test runs finished (one per QP reset)
+    auto prev_poll = last_packet;                    // when the counters were read in the previous loop iteration
+    auto run_t0 = last_packet, run_t1 = last_packet; // poll before the first and poll of the last counter change of the run
+    unsigned long run_rx0 = rx, run_sent0 = sent;    // counters before the first change of the run
+    bool counted = false;                            // the counters changed during this run
 
     std::signal(SIGINT, [](int) { stop = 1; });
     time_t last_event = time(nullptr);
@@ -239,14 +243,24 @@ int main(int argc, char *argv[]) {
         unsigned long new_rx   = sysfs("cyt_attr_nstats", "IBV RX pkgs: ");
         unsigned long new_sent = sysfs("cyt_attr_nstats", "IBV TX pkgs: ");
         unsigned long new_drop = sysfs("cyt_attr_nstats", "PSN drop cnt: ");
+        auto poll = std::chrono::steady_clock::now();
         if (new_rx != rx || new_sent != sent || new_drop != drop) {
-            printf("Packets: +%lu received, +%lu sent, +%lu dropped by the PSN check (total %lu / %lu / %lu)\n",
-                   new_rx - rx, new_sent - sent, new_drop - drop, new_rx, new_sent, new_drop);
+            if (!counted) {
+                run_t0 = prev_poll;
+                run_rx0 = rx;
+                run_sent0 = sent;
+                counted = true;
+            }
+            run_t1 = poll;
+            double dt = std::chrono::duration<double>(poll - prev_poll).count();
+            printf("Packets: +%lu received, +%lu sent, +%lu dropped by the PSN check (total %lu / %lu / %lu), %.0f received/s, %.0f sent/s\n",
+                   new_rx - rx, new_sent - sent, new_drop - drop, new_rx, new_sent, new_drop, (new_rx - rx) / dt, (new_sent - sent) / dt);
             rx = new_rx;
             sent = new_sent;
             drop = new_drop;
             event = true;
         }
+        prev_poll = poll;
 
         // Memory rows (16 bytes) that changed since the last print, per QP
         for (int i = 0; i < N_QPS; i++) {
@@ -278,6 +292,12 @@ int main(int argc, char *argv[]) {
                 printf("Run %u done: memory %s CRC32 0x%08x (%u bytes)%s\n", run, qp_name(i).c_str(), crcs.back()[i], mem_size,
                        qps[i].error ? ", QP in ERROR" : "");
                 if (qps[i].error) errs.back() += " " + qp_name(i);
+            }
+            if (counted) {
+                double dt = std::chrono::duration<double>(run_t1 - run_t0).count();
+                printf("Run %u speed: %lu packets received, %lu sent in %.3f s = %.0f received/s, %.0f sent/s (at least: the counters are read once per loop)\n",
+                       run, rx - run_rx0, sent - run_sent0, dt, (rx - run_rx0) / dt, (sent - run_sent0) / dt);
+                counted = false;
             }
             reset_qps();
             for (TestQp &q : qps) std::fill(q.seen.begin(), q.seen.end(), CANARY);

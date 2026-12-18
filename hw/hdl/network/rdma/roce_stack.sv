@@ -387,6 +387,74 @@ assign m_axis_dbg_0.ready = 1'b1;
 assign m_axis_dbg_1.ready = 1'b1;
 assign m_axis_dbg_2.ready = 1'b1;
 
+// Packets in flight inside the RoCE core.
+// inflight:    packets between the gap enforcer (first beat into HLS) and the point where each one ends:
+//              - data packets: rx_ibh_fsm (dbg_1, once per packet after the PSN/QP check, accepted or dropped)
+//              - control packets (ACK, SACK, NACK, PROBE, EP): rx_process_ibh sends them to the control path and
+//                they never reach rx_ibh_fsm, so they end at their last beat in rx_process_ibh (dbg_0)
+//              A bad ICRC does not drop the packet (crc.cpp forwards it anyway), so it still ends in one of the two.
+// wr_inflight: memory writes between the write command (rdma_wr_req) and the last beat of their payload
+logic       rx_hs, rx_sop, rx_in_pkt, ibh_done, ctrl_op, ctrl_done, wr_sop, wr_eop, ooo_arrival;
+logic [7:0] inflight, inflight_max, wr_inflight, wr_inflight_max;
+
+assign rx_hs       = gap_enforcer_to_hls.tvalid & gap_enforcer_to_hls.tready;
+assign rx_sop      = rx_hs & ~rx_in_pkt;
+assign ibh_done    = m_axis_dbg_1.valid & m_axis_dbg_1.ready;
+// dbg_0: [7:0] opcode; same list as checkIfMrcCtrl() in ib_utils.cpp
+assign ctrl_op     = m_axis_dbg_0.data[7:0] inside {8'hD1, 8'hDC, 8'hDD, 8'hDE, 8'hD8, 8'hD9};
+assign ctrl_done   = m_axis_dbg_0.valid & m_axis_dbg_0.ready & ctrl_op;
+assign wr_sop      = rdma_wr_req.valid & rdma_wr_req.ready;
+assign wr_eop      = m_axis_rdma_wr.tvalid & m_axis_rdma_wr.tready & m_axis_rdma_wr.tlast;
+// dbg_1: [55:32] psn, [63:56] dqp[7:0], [87:64] epsn
+assign ooo_arrival = ibh_done & (m_axis_dbg_1.data[55:32] != m_axis_dbg_1.data[87:64]);
+
+always_ff @(posedge nclk) begin
+    if (~nresetn) begin
+        rx_in_pkt       <= 1'b0;
+        inflight        <= '0;
+        inflight_max    <= '0;
+        wr_inflight     <= '0;
+        wr_inflight_max <= '0;
+    end else begin
+        if (rx_hs)
+            rx_in_pkt <= ~gap_enforcer_to_hls.tlast;
+        inflight    <= inflight    + rx_sop - ibh_done - ctrl_done;
+        wr_inflight <= wr_inflight + wr_sop - wr_eop;
+        if (inflight > inflight_max)
+            inflight_max <= inflight;
+        if (wr_inflight > wr_inflight_max)
+            wr_inflight_max <= wr_inflight;
+    end
+end
+
+ila_mrc_inflight inst_ila_mrc_inflight (
+    .clk(nclk),
+    .probe0(gap_enforcer_to_hls.tvalid),
+    .probe1(gap_enforcer_to_hls.tready),
+    .probe2(gap_enforcer_to_hls.tlast),
+    .probe3(rx_sop),
+    .probe4(m_axis_dbg_0.valid),
+    .probe5(m_axis_dbg_0.data),          // 104: [31:0] opcode, [63:32] psn, [95:64] dqp, [103:96] ctl
+    .probe6(m_axis_dbg_1.valid),
+    .probe7(m_axis_dbg_1.data),          // 104: [31:0] opcode, [55:32] psn, [63:56] dqp[7:0], [95:64] epsn,
+                                         //      [103:96] {qpOk, trimmed, newPsn, not_dup, invalidReq, badAccess, accepted, outOfWindow}
+    .probe8(m_axis_dbg_2.valid),
+    .probe9(m_axis_dbg_2.data),          // 104: [31:0] opcode, [63:32] psn, [95:64] dqp
+    .probe10(rdma_wr_req.valid),
+    .probe11(rdma_wr_req.ready),
+    .probe12(rdma_wr_req.data.len),
+    .probe13(m_axis_rdma_wr.tvalid),
+    .probe14(m_axis_rdma_wr.tready),
+    .probe15(m_axis_rdma_wr.tlast),
+    .probe16(inflight),
+    .probe17(inflight_max),
+    .probe18(ooo_arrival),
+    .probe19(psn_drop_pkg_count_data),
+    .probe20(crc_drop_pkg_count_data),
+    .probe21(wr_inflight),
+    .probe22(wr_inflight_max)
+);
+
 rocev2_ip rocev2_inst(
     .ap_clk(nclk), // input aclk
     .ap_rst_n(nresetn), // input aresetn

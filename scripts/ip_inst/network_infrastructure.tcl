@@ -107,6 +107,9 @@ set_property -dict [list CONFIG.FIFO_DEPTH {2048} CONFIG.TDATA_NUM_BYTES {64} CO
 create_ip -name axis_data_fifo -vendor xilinx.com -library ip -version 2.0 -module_name axis_data_fifo_512_cc_tx
 set_property -dict [list CONFIG.TDATA_NUM_BYTES {64} CONFIG.IS_ACLK_ASYNC {0} CONFIG.HAS_TKEEP {1} CONFIG.HAS_TLAST {1}] [get_ips axis_data_fifo_512_cc_tx]
 
+create_ip -name ila -vendor xilinx.com -library ip -module_name ila_mrc_inflight
+set_property -dict [list CONFIG.C_NUM_OF_PROBES {23} CONFIG.C_DATA_DEPTH {2048} CONFIG.C_ADV_TRIGGER {true} CONFIG.C_EN_STRG_QUAL {1} CONFIG.C_INPUT_PIPE_STAGES {2} CONFIG.C_PROBE5_WIDTH {104} CONFIG.C_PROBE7_WIDTH {104} CONFIG.C_PROBE9_WIDTH {104} CONFIG.C_PROBE12_WIDTH {28} CONFIG.C_PROBE16_WIDTH {8} CONFIG.C_PROBE17_WIDTH {8} CONFIG.C_PROBE19_WIDTH {32} CONFIG.C_PROBE20_WIDTH {32} CONFIG.C_PROBE21_WIDTH {8} CONFIG.C_PROBE22_WIDTH {8}] [get_ips ila_mrc_inflight]
+
 create_ip -name axis_data_fifo -vendor xilinx.com -library ip -version 2.0 -module_name axis_pkg_fifo_512 
 set_property -dict [list CONFIG.TDATA_NUM_BYTES {64} CONFIG.FIFO_MODE {2} CONFIG.HAS_TKEEP {1} CONFIG.HAS_TLAST {1} ] [get_ips axis_pkg_fifo_512]
 

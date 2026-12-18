@@ -15,6 +15,16 @@ import zlib
 import sys
 import socket
 import threading
+import ctypes, os, struct
+
+class iovec(ctypes.Structure):
+    _fields_ = [("base", ctypes.c_char_p), ("len", ctypes.c_size_t)]
+class msghdr(ctypes.Structure):
+    _fields_ = [("name", ctypes.c_char_p), ("namelen", ctypes.c_uint), ("iov", ctypes.POINTER(iovec)), ("iovlen", ctypes.c_size_t),
+                ("control", ctypes.c_void_p), ("controllen", ctypes.c_size_t), ("flags", ctypes.c_int)]
+class mmsghdr(ctypes.Structure):
+    _fields_ = [("hdr", msghdr), ("sent", ctypes.c_uint)]
+libc = ctypes.CDLL(None, use_errno=True)
 
 import config
 from mrc import *
@@ -54,7 +64,8 @@ def qp_name(qpn, qpns):
 
 expected_ctrl_pkts = []
 unexpected_ctrl_pkts = []  # replies no step expects: a reply where the FPGA must stay silent
-
+tx_log = []  # (time, UDP payload bytes) of every packet sent to the FPGA
+rx_log = []  # (time, UDP payload bytes) of every packet received from the FPGA
 
 def to_bytes(value, size):
     return value.to_bytes(size, "big")
@@ -310,11 +321,33 @@ def tx_socket(src_port):
     return tx_sockets[src_port]
 
 
-def send(frame):
+def send_slow(frame):
     sock = tx_socket(frame["src_port"])
     sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, frame["tos"])
     sock.sendto(frame["payload"], (config.FPGA_IP, config.DST_PORT))
+    tx_log.append((time.perf_counter(), len(frame["payload"])))
 
+
+def send_burst(frames):
+    # one syscall for all the frames: they must have the same src_port and tos
+    sock = tx_socket(frames[0]["src_port"])
+    sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, frames[0]["tos"])
+    addr = struct.pack("=H", socket.AF_INET) + struct.pack("!H", config.DST_PORT) + socket.inet_aton(config.FPGA_IP) + bytes(8)
+    n = len(frames)
+    iovs = (iovec * n)(*[iovec(f["payload"], len(f["payload"])) for f in frames])
+    msgs = (mmsghdr * n)()
+    for i in range(n):
+        msgs[i].hdr = msghdr(addr, len(addr), ctypes.pointer(iovs[i]), 1, None, 0, 0)
+    done = 0
+    while done < n:
+        r = libc.sendmmsg(sock.fileno(), ctypes.byref(msgs, done * ctypes.sizeof(mmsghdr)), n - done, 0)
+        if r < 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+        now = time.perf_counter()  # one sendmmsg call: its r frames share the time it returned
+        tx_log.extend((now, len(f["payload"])) for f in frames[done:done + r])
+        done += r
+        
 
 def receive_loop(sock, stop):
     while not stop.is_set():
@@ -323,6 +356,7 @@ def receive_loop(sock, stop):
         except socket.timeout:
             continue
         if addr == config.FPGA_IP:
+            rx_log.append((time.perf_counter(), len(data)))
             on_packet(data)
 
 
@@ -330,6 +364,14 @@ def udp_in_errors():
     with open("/proc/net/snmp") as f:
         rows = [l.split() for l in f if l.startswith("Udp:")]
     return int(rows[1][rows[0].index("InErrors")])
+
+
+def speed(log, gap=0.5):
+    pairs = [(b[0] - a[0], b[1]) for a, b in zip(log, log[1:]) if b[0] - a[0] < gap]
+    active = sum(dt for dt, _ in pairs)
+    if active == 0:
+        return "not enough packets to measure"
+    return f"{len(pairs) / active:.0f} packets/s, {8 * sum(size for _, size in pairs) / active / 1e6:.2f} Mbit/s"
 
 
 def run(steps):
@@ -343,12 +385,21 @@ def run(steps):
     receiver = threading.Thread(target=receive_loop, args=(rx, stop), daemon=True)
     receiver.start()
 
-    for s in steps:
-        expected_ctrl_pkts.extend(s["expect"])
-        send(s["send"])
-        bth = parse_bth(s["send"]["payload"])
-        print(f"[TX]            QP {qp_name(bth['dest_qp'], FPGA_QPN)}: {show(bth)}")
-        time.sleep(s["wait"])
+    max_burst = getattr(config, "BURST", 1)
+    i = 0
+    while i < len(steps):
+        group = [steps[i]]
+        while (len(group) < max_burst and i + len(group) < len(steps) and group[-1]["wait"] == 0
+            and all(steps[i + len(group)]["send"][k] == group[0]["send"][k] for k in ("src_port", "tos"))):
+            group.append(steps[i + len(group)])
+        for s in group:
+            expected_ctrl_pkts.extend(s["expect"])
+        send_burst([s["send"] for s in group])
+        for s in group:
+            bth = parse_bth(s["send"]["payload"])
+            print(f"[TX]            QP {qp_name(bth['dest_qp'], FPGA_QPN)}: {show(bth)}")
+        time.sleep(group[-1]["wait"])
+        i += len(group)
 
     time.sleep(config.RX_TIMEOUT)
     stop.set()
@@ -361,6 +412,9 @@ def run(steps):
         print(f"\033[31mFAIL\033[0m: {len(expected_ctrl_pkts)} expected packet(s) did not arrive, {len(unexpected_ctrl_pkts)} unexpected")
     else:
         print(f"\033[32mPASS\033[0m: every expected packet arrived")
+
+    print(f"Sent to the FPGA:       {len(tx_log)} packets, {speed(tx_log)}")
+    print(f"Received from the FPGA: {len(rx_log)} packets, {speed(rx_log)}")
 
     udp_err_delta = udp_in_errors() - udp_err_before
     print(f"Udp InErrors during the run: {udp_err_delta}" + (" (these might be NACKs with a length mismatch, as the MRC spec asks, dropped by the kernel)" if udp_err_delta else ""))
@@ -504,7 +558,7 @@ steps = [
     # R_Key violation (Table 6-14): NAK Remote Access Error, QP to ERROR. ERROR is sticky: every packet after it is dropped
     # silently (no ACK, SACK, NACK or second NAK), nothing is written and no ImmDt is released, until ./test sets the QP up again
     step(make_write(PA, seed=0x0E), expect_ack(PA, msn=1), expect_sack(PA, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),
-    step(make_write(PA + 1, r_key=R_KEY[0] ^ 0xFFFF), expect_nak(2, psn=(P + 1) % 2**24, msn=1)),
+    step(make_write(PA + 1, r_key=R_KEY[0] ^ 0xFFFF), expect_nak(2, psn=(PA + 1) % 2**24, msn=1)),
     step(make_write(PA + 1)),                                                  # same PSN, right key
     step(make_write(PA + 2)),                                                  # next in order
     step(make_write(PA)),                                                      # duplicate: re-ACKed if the QP were in RTS
@@ -564,6 +618,14 @@ steps = [
     step(make_write(PA + 6, opcode=WRITE_ONLY_IMM, payload_len=0, rqmsn=4, imm=0xe0000004), expect_ack(PA + 6, msn=7), expect_sack(PA + 6, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),  # two zero-length ONLY_IMM back to back
     step(make_write(PA + 7, opcode=WRITE_ONLY_IMM, payload_len=0, rqmsn=5, imm=0xe0000005), expect_ack(PA + 7, msn=8), expect_sack(PA + 7, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),
     step(make_write(PA + 8, opcode=WRITE_ONLY_IMM, seed=0x81, rqmsn=6, imm=0xe0000006), expect_ack(PA + 8, msn=9), expect_sack(PA + 8, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0), wait=NEW_QP),  # row +0x200: a WriteIMM with data after them still needs its own completion
+
+    # --- more zero-length WriteIMMs: ./test must print 0xf0000001, 0xf0000002, 0xf0000003 once each, memory untouched ---
+    step(make_write(PA, opcode=WRITE_ONLY_IMM, payload_len=0, rqmsn=1, imm=0xf0000001, r_key=R_KEY[0] ^ 0xFFFF), expect_ack(PA, msn=1), expect_sack(PA, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),  # wrong R_Key: not checked
+    step(make_write(PA, opcode=WRITE_ONLY_IMM, payload_len=0, rqmsn=1, imm=0xf0000001), expect_ack(PA, msn=1), expect_sack(PA, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),  # duplicate: no second ImmDt
+    step(make_write(PA + 2, opcode=WRITE_ONLY_IMM, payload_len=0, rqmsn=2, imm=0xf0000002), expect_sack(PA, ack_psn_offset=2, sack_offset=0, sack_bitmap=0x5, ooo_count=1)),  # held
+    step(make_write(PA + 3, opcode=WRITE_ONLY_IMM, payload_len=0, rqmsn=3, imm=0xf0000003), expect_sack(PA, ack_psn_offset=3, sack_offset=0, sack_bitmap=0xd, ooo_count=2)),  # held
+    step(make_write(PA + 1, payload_len=0), expect_ack(PA + 3, msn=4), expect_sack(PA + 3, ack_psn_offset=-2, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),  # releases both at once
+    step(make_write(PA + 4, opcode=WRITE_LAST_IMM, payload_len=0, dma_len=PMTU + 50, rqmsn=4, imm=0xf0000004), expect_nak(1, psn=(PA + 4) % 2**24, msn=4), wait=NEW_QP),  # zero-length LAST_IMM is illegal: NAK, no ImmDt
 ]
 
 # isolation between QP A and QP B: B's PSN space starts at PB
