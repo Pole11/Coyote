@@ -36,6 +36,7 @@ for arg in sys.argv[1:]:
 
 N_QPS = getattr(config, "N_QPS", 1)  # QPs set up by ./test (its -n option), as it prints it (N_QPS=...)
 VFPGA = getattr(config, "VFPGA", 0)  # vFPGA of the QPs, as ./test prints it (VFPGA=...)
+RECVS = getattr(config, "RECVS", 32)  # receive WQEs ./test posts per QP at each reset (its -r), as it prints it (RECVS=...)
 # names as in main.cpp: vFPGA id + two letters, V0_AA, V0_AB, ..., V0_AZ, V0_BA, ...
 QP_NAMES = [f"V{VFPGA}_{chr(ord('A') + i // 26)}{chr(ord('A') + i % 26)}" for i in range(N_QPS)]
 
@@ -628,6 +629,18 @@ steps = [
     step(make_write(PA + 4, opcode=WRITE_LAST_IMM, payload_len=0, dma_len=PMTU + 50, rqmsn=4, imm=0xf0000004), expect_nak(1, psn=(PA + 4) % 2**24, msn=4), wait=NEW_QP),  # zero-length LAST_IMM is illegal: NAK, no ImmDt
 ]
 
+# no receive WQE (Table 6-15): RECVS + 1 WriteIMMs held behind a hole at PA are released together by the packet that closes it.
+# NAK Remote Operational Error with the PSN of the first WriteIMM without a WQE (the last one) and the MSN before it, QP to ERROR.
+# Their data is already written (memory rows +0x040 ..), no ImmDt 0xd00000xx is released. Needs RECVS + 1 <= max_wimm_inflight (32)
+if RECVS < 32:
+    steps += [step(make_write(PA + i, opcode=WRITE_ONLY_IMM, ar=False, seed=i, rqmsn=i, imm=0xd0000000 | i)) for i in range(1, RECVS + 2)]
+    steps += [
+        step(make_write(PA), expect_nak(3, psn=(PA + RECVS + 1) % 2**24, msn=0)),
+        step(make_write(PA + RECVS + 2), wait=NEW_QP),  # QP in ERROR: no reply
+    ]
+else:
+    print(f"RECVS = {RECVS}: the no receive WQE scenario needs RECVS < 32 (./test -r), skipped")
+
 # isolation between QP A and QP B: B's PSN space starts at PB
 if N_QPS >= 2:
     PB = FIRST_PSN[1]
@@ -671,7 +684,7 @@ def expected_memory(steps, qp=0):
     its opcode is an MRC Write, its QPN is this QP's and its PSN is new (not a duplicate, not behind the window).
     Only packets sent to this QP change its state: a NAK on another QP does not put this one in ERROR."""
     qpn, vaddr_base, first_psn = FPGA_QPN[qp], VADDR_BASE[qp], FIRST_PSN[qp]
-    runs = []
+    runs, errors = [], []  # errors[run]: this QP ends the run in ERROR
     mem = bytearray([CANARY]) * MEM_SIZE
     received = set()
     cack = first_psn % 2**24  # next PSN in order
@@ -692,11 +705,12 @@ def expected_memory(steps, qp=0):
             error = True
         if s["wait"] >= NEW_QP or s is steps[-1]:
             runs.append(bytes(mem))
+            errors.append(error)
             mem = bytearray([CANARY]) * MEM_SIZE
             received = set()
             cack = first_psn % 2**24
             error = False
-    return runs
+    return runs, errors
 
 
 def dump_memory(mem, path, qp=0):
@@ -711,7 +725,7 @@ def dump_memory(mem, path, qp=0):
 
 def print_expected_memory(steps):
     print(f"\nExpected memory ({MEM_SIZE} bytes, CRC32 as printed by ./test at each QP reset):")
-    mems = [expected_memory(steps, qp) for qp in range(N_QPS)]  # mems[qp][run]
+    mems, errs = zip(*[expected_memory(steps, qp) for qp in range(N_QPS)])  # mems[qp][run], errs[qp][run]
     for run_i in range(len(mems[0])):
         crcs, paths = [], []
         for qp in range(N_QPS):
@@ -720,7 +734,8 @@ def print_expected_memory(steps):
             crcs.append(f"{QP_NAMES[qp]} CRC32 0x{zlib.crc32(mems[qp][run_i]):08x}")
             #paths.append(path)
         #print(f"  run {run_i + 1:2d}:  {'  '.join(crcs)}  ({', '.join(paths)})")
-        print(f"  run {run_i + 1:2d}:  {'  '.join(crcs)}")
+        in_error = "".join(f" {QP_NAMES[qp]}" for qp in range(N_QPS) if errs[qp][run_i])
+        print(f"  run {run_i + 1:2d}:  {'  '.join(crcs)}  QPs in ERROR:{in_error or ' none'}")
 
 
 if __name__ == "__main__":

@@ -48,7 +48,6 @@ static volatile std::sig_atomic_t stop = 0;
 
 static const uint8_t  CANARY  = 0xEE;   // fills the memory regions: any other byte was written by a packet
 static const uint32_t TX_SIZE = 65536;  // size of each local region (source of the FPGA's own Writes)
-static const uint16_t RECVS   = 32;     // receive WQEs per QP: each WriteIMM consumes one
 static const unsigned IDLE_MS = 2000;   // this long without packets after a test run: reset the QPs and print the command again
 static const time_t   MAX_IDLE_S = 120; // the program stops by itself after this many seconds without packets
 static const char    *TEST_CMD = "python3 requestor.py"; // command run on the requestor host, the QP values are appended
@@ -92,11 +91,13 @@ int main(int argc, char *argv[]) {
     std::string peer_ip;
     unsigned int mem_size;
     int n_qps;
+    unsigned int recvs;
 
     boost::program_options::options_description options("MRC responder test");
     options.add_options()
         ("peer_ip,p", boost::program_options::value<std::string>(&peer_ip)->default_value(""), "IP of the host that runs the Python test")
         ("n_qps,n", boost::program_options::value<int>(&n_qps)->default_value(5), "QPs to set up (1..64), named V<vfid>_AA, _AB, ...")
+        ("recvs,r", boost::program_options::value<unsigned int>(&recvs)->default_value(8), "Receive WQEs posted per QP at each reset: each WriteIMM consumes one")
         ("max_size,X", boost::program_options::value<unsigned int>(&mem_size)->default_value(MAX_TRANSFER_SIZE_DEFAULT), "Bytes of each memory region");
     boost::program_options::variables_map vm;
     boost::program_options::store(boost::program_options::parse_command_line(argc, argv, options), vm);
@@ -151,7 +152,7 @@ int main(int argc, char *argv[]) {
             q.error = false;
         }
         while (qps[0].thread->getCSR(0) >> 63) {}                    // drop WriteIMM completions of the previous run
-        for (TestQp &q : qps) q.thread->postRecv(RECVS);
+        for (TestQp &q : qps) q.thread->postRecv(recvs);
     };
     std::vector<std::vector<uint32_t>> crcs; // crcs[run][qp]: memory CRC32 of each QP at the end of each run
     std::vector<std::string> errs;           // errs[run]: QPs that were in ERROR in that run ("" if none)
@@ -165,7 +166,7 @@ int main(int argc, char *argv[]) {
             }
             printf("\n");
         }
-        printf("Waiting for packets (Ctrl+C to stop). Run this on the requestor host:\n```bash\n%s VFPGA=%d N_QPS=%d BURST=16", TEST_CMD, DEFAULT_VFPGA_ID, N_QPS);
+        printf("Waiting for packets (Ctrl+C to stop). Run this on the requestor host:\n```bash\n%s VFPGA=%d N_QPS=%d RECVS=%u BURST=16", TEST_CMD, DEFAULT_VFPGA_ID, N_QPS, recvs);
         for (int i = 0; i < N_QPS; i++) {
             std::string name = qp_name(i);  // FIRST_PSN_V0_AA=..., FIRST_PSN_V0_AB=..., as requestor.py reads them
             const char *n = name.c_str();
@@ -187,7 +188,7 @@ int main(int argc, char *argv[]) {
                qp_name(i).c_str(), qps[i].qp->local.qpn, mem_size, (void *) qps[i].mem, qps[i].qp->local.rkey, TX_SIZE,
                (void *) qps[i].tx, qps[i].qp->remote.qpn);
     }
-    printf("Memory filled with 0x%02x, %u receive WQEs per QP, one reposted after every WriteIMM\n\n", CANARY, RECVS);
+    printf("Memory filled with 0x%02x, %u receive WQEs per QP, one reposted after every WriteIMM\n\n", CANARY, recvs);
     printf("Values for config.py (they do not change between runs):\n```python\n");
     printf("FPGA_IP    = \"%s\"\n", inet_ntoa(fpga_ip));
     printf("FPGA_MAC   = \"%02lx:%02lx:%02lx:%02lx:%02lx:%02lx\"\n",
