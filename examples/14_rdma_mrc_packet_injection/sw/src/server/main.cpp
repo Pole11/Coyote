@@ -149,6 +149,8 @@ int main(int argc, char *argv[]) {
         for (TestQp &q : qps) {                                      // the setup takes the QP out of ERROR: wait until the
             for (int k = 0; k < 1000 && q.thread->isQpInError(); k++) // FPGA reports it (a few microseconds), at most 10 ms
                 usleep(10);
+            if (q.thread->isQpInError())
+                printf("QP (QPN 0x%x) is still in ERROR after the reset\n", q.qp->local.qpn);
             q.error = false;
         }
         while (qps[0].thread->getCSR(0) >> 63) {}                    // drop WriteIMM completions of the previous run

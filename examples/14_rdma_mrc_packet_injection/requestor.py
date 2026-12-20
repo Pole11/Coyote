@@ -738,6 +738,22 @@ def print_expected_memory(steps):
         print(f"  run {run_i + 1:2d}:  {'  '.join(crcs)}  QPs in ERROR:{in_error or ' none'}")
 
 
+def capture_steps(n, length):
+    # n in-order WRITE ONLY of length bytes on QP A, one burst: every packet is accepted and written to memory
+    out, cnt = [], 0
+    for i in range(n):
+        last = i == n - 1
+        cnt += max(length, 1024)  # sack_trigger_cnt of rx_ibh_fsm (7.5.2)
+        expected = [expect_ack(PA + i, msn=n)] if last else []
+        if last or cnt > 16384:   # MRC_SACK_GEN_THRESHOLD
+            expected.append(expect_sack(PA + i, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0))
+            cnt = 0
+        out.append(step(make_write(PA + i, payload_len=length, seed=i, ar=last), *expected))
+    return out
+
+
 if __name__ == "__main__":
+    if hasattr(config, "CAPTURE"):
+        steps = capture_steps(config.CAPTURE, getattr(config, "CAPTURE_LEN", PMTU))
     run(steps)
     print_expected_memory(steps)
