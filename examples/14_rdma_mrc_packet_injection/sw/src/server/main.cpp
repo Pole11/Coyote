@@ -137,7 +137,15 @@ int main(int argc, char *argv[]) {
         q.qp->remote.rkey  = 0;
         q.qp->remote.vaddr = nullptr;
     }
-    qps[0].thread->doArpLookup(qps[0].qp->remote.ip_addr); // the FPGA's ARP table is shared by all QPs
+    // the FPGA drops a reply whose destination is not in its ARP table yet (mac_ip_encode): repeat the lookup until
+    // an ARP packet comes back, at most 5 s, so that the first replies of the first run are not lost
+    unsigned long arp_rx = sysfs("cyt_attr_nstats", "ARP RX pkgs: ");
+    for (int k = 0; k < 50 && sysfs("cyt_attr_nstats", "ARP RX pkgs: ") == arp_rx; k++) {
+        qps[0].thread->doArpLookup(qps[0].qp->remote.ip_addr); // the FPGA's ARP table is shared by all QPs
+        usleep(100000);
+    }
+    if (sysfs("cyt_attr_nstats", "ARP RX pkgs: ") == arp_rx)
+        printf("No ARP reply from %s: the FPGA may drop its first replies\n", peer_ip.c_str());
 
     // New connections with the same QPNs, PSNs, keys and memory: what the printed command expects
     auto reset_qps = [&]() {
