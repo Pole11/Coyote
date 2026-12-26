@@ -195,13 +195,15 @@ def expect_nack(psn, reason, **fields):
     return {"type": "NACK", "psn": psn, "nack_psn": psn, "reason": reason, **fields}
 
 
-def step(packet, *expected, wait=0):
+def step(packet, *expected, wait=0, burst=False):
     # every reply of a QP carries its remote QPN (dest_qp): an expectation only matches a reply of the QP it was sent to
+    # burst = True: sent in the same sendmmsg as the next step whatever BURST is, so both reach the FPGA back to back
+    # (the next step must have the same src_port and tos, and this one wait = 0)
     dest_qp = packet["write"]["dest_qp"]
     if dest_qp in FPGA_QPN:
         for e in expected:
             e.setdefault("dest_qp", REMOTE_QPN[FPGA_QPN.index(dest_qp)])
-    return {"send": packet, "expect": list(expected), "wait": wait}
+    return {"send": packet, "expect": list(expected), "wait": wait, "burst": burst}
 
 
 def signed16(value):
@@ -390,7 +392,7 @@ def run(steps):
     i = 0
     while i < len(steps):
         group = [steps[i]]
-        while (len(group) < max_burst and i + len(group) < len(steps) and group[-1]["wait"] == 0
+        while ((len(group) < max_burst or group[-1]["burst"]) and i + len(group) < len(steps) and group[-1]["wait"] == 0
             and all(steps[i + len(group)]["send"][k] == group[0]["send"][k] for k in ("src_port", "tos"))):
             group.append(steps[i + len(group)])
         for s in group:
@@ -427,7 +429,7 @@ MEM_SIZE = 1 << 20  # -X of ./test
 NEW_QP = 4          # seconds without packets: more than IDLE_MS of ./test, which then sets the QP up again
 
 steps = [
-    # --- QP 1: in order, out of order, duplicates, window (your 6 steps first) ---
+    # QP 1: in order, out of order, duplicates, window
     step(make_write(PA, seed=0x01), expect_ack(PA, msn=1), expect_sack(PA, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),
     step(make_write(PA + 2, seed=0x03), expect_sack(PA, ack_psn_offset=2, sack_offset=0, sack_bitmap=0x5, ooo_count=1)),
     step(make_write(PA + 1, seed=0x02), expect_ack(PA + 2, msn=3), expect_sack(PA + 2, ack_psn_offset=-1, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),
@@ -531,7 +533,7 @@ steps = [
     step(make_write(PA + 300, opcode=0xc4)),  # unsupported opcode out of window: no reply
     step(make_write(PA + 49), expect_ack(PA + 49, msn=50), expect_sack(PA + 49, ack_psn_offset=0, sack_offset=63, sack_bitmap=0x0, ooo_count=1), wait=NEW_QP),
 
-    # --- each QP below ends in ERROR: NEW_QP lets ./test set the QP up again (IDLE_MS) ---
+    # each QP below ends in ERROR: NEW_QP lets ./test set the QP up again (IDLE_MS)
 
     # unsupported opcode (0xC4) on a new PSN: NAK Invalid Request with its PSN and the MSN before it, QP to ERROR
     step(make_write(PA), expect_ack(PA, msn=1), expect_sack(PA, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),
@@ -581,7 +583,7 @@ steps = [
     step(make_write(PA + 4, opcode=WRITE_ONLY_IMM, rqmsn=34, imm=0xb0000022), expect_nak(1, psn=(PA + 4) % 2**24, msn=2)),
     step(make_write(PA + 2), wait=NEW_QP),  # QP in ERROR: no reply, the ImmDt of RQMSN 33 is never released
 
-    # --- multi-packet messages: FIRST / MIDDLE carry exactly PMTU bytes, the interface needs an MTU of at least 4200 ---
+    # multi-packet messages: FIRST / MIDDLE carry exactly PMTU bytes, the interface needs an MTU of at least 4200
     step(make_write(PA, opcode=WRITE_FIRST, payload_len=PMTU, seed=0xa1, va=VADDR_BASE[0] + 0x10000, dma_len=2 * PMTU + 100), expect_ack(PA, msn=0), expect_sack(PA, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),
     step(make_write(PA + 1, opcode=WRITE_MIDDLE, payload_len=PMTU, seed=0xa2, va=VADDR_BASE[0] + 0x10000 + PMTU, dma_len=2 * PMTU + 100), expect_ack(PA + 1, msn=0), expect_sack(PA + 1, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),
     step(make_write(PA + 2, opcode=WRITE_LAST, payload_len=100, seed=0xa3, va=VADDR_BASE[0] + 0x10000 + 2 * PMTU, dma_len=2 * PMTU + 100), expect_ack(PA + 2, msn=1), expect_sack(PA + 2, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),
@@ -608,8 +610,8 @@ steps = [
     # ONLY longer than PMTU: NAK Invalid Request, QP to ERROR
     step(make_write(PA + 14, payload_len=PMTU + 4), expect_nak(1, psn=(PA + 14) % 2**24, msn=5), wait=NEW_QP),
     
-    # --- zero-length Writes and WriteIMMs (fixes: zero-length Write, nodata). ./test must print the ImmDt 0xe0000001 .. 0xe0000006
-    # in this order, and the memory rows +0x040 (11..), +0x0c0 (31..), +0x100 (51..), +0x200 (81..) ---
+    # zero-length Writes and WriteIMMs. ./test must print the ImmDt 0xe0000001 .. 0xe0000006
+    # in this order, and the memory rows +0x040 (11..), +0x0c0 (31..), +0x100 (51..), +0x200 (81..)
     step(make_write(PA, opcode=WRITE_ONLY_IMM, payload_len=0, rqmsn=1, imm=0xe0000001), expect_ack(PA, msn=1), expect_sack(PA, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),  # zero-length ONLY_IMM in order: released at once, nodata
     step(make_write(PA + 1, seed=0x11), expect_ack(PA + 1, msn=2), expect_sack(PA + 1, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),  # row +0x040: the data path still works after it
     step(make_write(PA + 3, opcode=WRITE_ONLY_IMM, seed=0x31, rqmsn=2, imm=0xe0000002), expect_sack(PA + 1, ack_psn_offset=2, sack_offset=0, sack_bitmap=0x5, ooo_count=1)),  # WriteIMM ahead of a hole: row +0x0c0 written now, ImmDt held
@@ -620,7 +622,7 @@ steps = [
     step(make_write(PA + 7, opcode=WRITE_ONLY_IMM, payload_len=0, rqmsn=5, imm=0xe0000005), expect_ack(PA + 7, msn=8), expect_sack(PA + 7, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),
     step(make_write(PA + 8, opcode=WRITE_ONLY_IMM, seed=0x81, rqmsn=6, imm=0xe0000006), expect_ack(PA + 8, msn=9), expect_sack(PA + 8, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0), wait=NEW_QP),  # row +0x200: a WriteIMM with data after them still needs its own completion
 
-    # --- more zero-length WriteIMMs: ./test must print 0xf0000001, 0xf0000002, 0xf0000003 once each, memory untouched ---
+    # more zero-length WriteIMMs: ./test must print 0xf0000001, 0xf0000002, 0xf0000003 once each, memory untouched
     step(make_write(PA, opcode=WRITE_ONLY_IMM, payload_len=0, rqmsn=1, imm=0xf0000001, r_key=R_KEY[0] ^ 0xFFFF), expect_ack(PA, msn=1), expect_sack(PA, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),  # wrong R_Key: not checked
     step(make_write(PA, opcode=WRITE_ONLY_IMM, payload_len=0, rqmsn=1, imm=0xf0000001), expect_ack(PA, msn=1), expect_sack(PA, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),  # duplicate: no second ImmDt
     step(make_write(PA + 2, opcode=WRITE_ONLY_IMM, payload_len=0, rqmsn=2, imm=0xf0000002), expect_sack(PA, ack_psn_offset=2, sack_offset=0, sack_bitmap=0x5, ooo_count=1)),  # held
@@ -645,8 +647,8 @@ else:
 if N_QPS >= 2:
     PB = FIRST_PSN[1]
     steps += [
-        # --- isolation between QP A and QP B (needs N_QPS >= 2). ./test must print ImmDt 0xa0000001 with QPN of A and
-        # 0xb0000001 with QPN of B; memory A rows +0x000..+0x0c0 (seeds a1, a2, a3, a4), memory B rows +0x000..+0x0c0 (b1..b4) ---
+        # isolation between QP A and QP B (needs N_QPS >= 2). ./test must print ImmDt 0xa0000001 with QPN of A and
+        # 0xb0000001 with QPN of B; memory A rows +0x000..+0x0c0 (seeds a1, a2, a3, a4), memory B rows +0x000..+0x0c0 (b1..b4)
         step(make_write(PA, seed=0xa1), expect_ack(PA, msn=1), expect_sack(PA, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),  # A in order
         step(make_write(PB, qp=1, seed=0xb1), expect_ack(PB, msn=1), expect_sack(PB, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),  # B in order: its own PSN space and MSN
         step(make_write(PA + 2, seed=0xa3), expect_sack(PA, ack_psn_offset=2, sack_offset=0, sack_bitmap=0x5, ooo_count=1)),  # hole on A: SACK only
@@ -674,6 +676,21 @@ if N_QPS >= 2:
                 expect_ack(FIRST_PSN[i] + k, msn=k + 1),
                 expect_sack(FIRST_PSN[i] + k, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0),
                 wait=NEW_QP if (last_round and i == N_QPS - 1) else 0))
+
+# duplicate ACK MSN under back-to-back traffic (testbench scenario S8): a duplicate's ACK carries the MSN of its cack_psn,
+# whatever is right behind or in front of it. Each pair is one sendmmsg (burst=True). A DUT that reads the MSN when the ACK
+# leaves (before the fix) can answer the first duplicate with MSN 1 (the original's update not done yet) and the second
+# with MSN 4 (the new Write's update already done)
+steps += [
+    step(make_write(PA, seed=0x61), expect_ack(PA, msn=1), expect_sack(PA, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),
+    # a Write and, right behind it, its duplicate: both ACKed with MSN 2
+    step(make_write(PA + 1, seed=0x62), expect_ack(PA + 1, msn=2), expect_sack(PA + 1, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0), burst=True),
+    step(make_write(PA + 1, seed=0x62), expect_ack(PA + 1, msn=2), expect_sack(PA + 1, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),  # duplicate
+    step(make_write(PA + 2, seed=0x63), expect_ack(PA + 2, msn=3), expect_sack(PA + 2, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0)),
+    # a duplicate of an older PSN and, right behind it, a new Write: the duplicate is ACKed with MSN 3 (cack PA + 2), the new one with 4
+    step(make_write(PA + 1, seed=0x62), expect_ack(PA + 2, msn=3), expect_sack(PA + 2, ack_psn_offset=-1, sack_offset=0, sack_bitmap=0x1, ooo_count=0), burst=True),  # duplicate
+    step(make_write(PA + 3, seed=0x64), expect_ack(PA + 3, msn=4), expect_sack(PA + 3, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0), wait=NEW_QP),
+]
 
 CANARY = 0xEE  # CANARY of ./test
 
@@ -743,7 +760,7 @@ def capture_steps(n, length):
     out, cnt = [], 0
     for i in range(n):
         last = i == n - 1
-        cnt += max(length, 1024)  # sack_trigger_cnt of rx_ibh_fsm (7.5.2)
+        cnt += max(length, 1024)  # sack_trigger_cnt of rx_rsp_check (7.5.2)
         expected = [expect_ack(PA + i, msn=n)] if last else []
         if last or cnt > 16384:   # MRC_SACK_GEN_THRESHOLD
             expected.append(expect_sack(PA + i, ack_psn_offset=0, sack_offset=0, sack_bitmap=0x1, ooo_count=0))

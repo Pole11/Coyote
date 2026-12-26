@@ -1,9 +1,28 @@
 #!/usr/bin/env python3
-"""Interactive checks for the Coyote + MRC test setup on HACC.
+"""Interactive checks for the Coyote + MRC test setup on HACC (example 14). README.md has the full guide.
 
-Run it on the FPGA host (the node whose card you test), in your home folder, next to ila_capture.tcl.
-./test must run with its output saved:  ./test -p <peer data1 IP> -X 1048576 -n 1 | tee ~/test_out.txt
-The traffic host (PEER) is reached with ssh; the home folder is shared between the HACC nodes.
+Where: on the FPGA host (the node whose card you test). The traffic host (PEER) is reached with ssh, without a password
+(ssh -o BatchMode=yes); the home folder is shared between the HACC nodes.
+
+Setup, once, on the FPGA host:
+    cp <coyote>/examples/14_rdma_mrc_packet_injection/{hacc_helper.py,ila_capture.tcl} ~
+    cp <build_hw>/bitstreams/cyt_top.ltx ~/cyt_top.ltx      # probes of the loaded bitstream (menu entry p copies it)
+    vivado must be in PATH (ILAs and JTAG serials)
+
+Run:
+    1. ./test with its output saved (-X 1048576: the expected memory of requestor.py is 1 MiB per QP):
+           cd <coyote>/examples/14_rdma_mrc_packet_injection/sw/build_server
+           ./test -p <data1 IP of the traffic host> -X 1048576 -n 1 | tee ~/test_out.txt
+    2. in a second terminal:
+           PEER=<traffic host name hacc-u55c-xx> SERIAL=<card JTAG serial> python3 ~/hacc_helper.py
+
+Settings: the environment variables in S below (PEER, SERIAL, COYOTE, LTX, TCL, TEST_OUT, IFACE, SYSFS), or menu entry s.
+First session: entries 1, 3 (finds SERIAL if there is one board), 4, 5, 6, then 11 (ARP warm-up) and 10 (full functional
+test: requestor.py on the traffic host, its PASS/FAIL and the memory CRC32 of every run against ./test). 12 measures with
+the ILAs how many packets are in the FPGA at once; h is the health check when something hangs; p reprograms the card.
+
+The ILAs are armed through ila_capture.tcl (vivado batch, modes list / now / arrival / roce / roce_wr / sanity / capture /
+stall). Captures go to the home folder: hc_now, hc_stall, hc_<mode> (.csv and .vcd).
 """
 import csv, glob, os, queue, re, shlex, signal, subprocess, tempfile, threading, time, zlib
 

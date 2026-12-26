@@ -55,3 +55,4 @@ docs/docs-driver/
 fpga_state.json
 expected_mem.txt
 integration_trace.jsonl
+*.patch

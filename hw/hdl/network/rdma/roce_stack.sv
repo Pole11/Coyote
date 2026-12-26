@@ -389,9 +389,9 @@ assign m_axis_dbg_2.ready = 1'b1;
 
 // Packets in flight inside the RoCE core.
 // inflight:    packets between the gap enforcer (first beat into HLS) and the point where each one ends:
-//              - data packets: rx_ibh_fsm (dbg_1, once per packet after the PSN/QP check, accepted or dropped)
-//              - control packets (ACK, SACK, NACK, PROBE, EP): rx_process_ibh sends them to the control path and
-//                they never reach rx_ibh_fsm, so they end at their last beat in rx_process_ibh (dbg_0)
+//              - data packets: rx_rsp_check (dbg_1, once per packet after the PSN/QP check, accepted or dropped)
+//              - control packets (ACK, SACK, NACK, PROBE, EP): rx_parse_bth sends them to the control path and
+//                they never reach rx_rsp_check, so they end at their last beat in rx_parse_bth (dbg_0)
 //              A bad ICRC does not drop the packet (crc.cpp forwards it anyway), so it still ends in one of the two.
 // wr_inflight: memory writes between the write command (rdma_wr_req) and the last beat of their payload
 logic       rx_hs, rx_sop, rx_in_pkt, ibh_done, ctrl_op, ctrl_done, wr_sop, wr_eop, ooo_arrival;
@@ -400,7 +400,7 @@ logic [7:0] inflight, inflight_max, wr_inflight, wr_inflight_max;
 assign rx_hs       = gap_enforcer_to_hls.tvalid & gap_enforcer_to_hls.tready;
 assign rx_sop      = rx_hs & ~rx_in_pkt;
 assign ibh_done    = m_axis_dbg_1.valid & m_axis_dbg_1.ready;
-// dbg_0: [7:0] opcode; same list as checkIfMrcCtrl() in ib_utils.cpp
+// dbg_0: [7:0] opcode; same list as checkIfMrcCtrl() in mrc_headers.cpp
 assign ctrl_op     = m_axis_dbg_0.data[7:0] inside {8'hD1, 8'hDC, 8'hDD, 8'hDE, 8'hD8, 8'hD9};
 assign ctrl_done   = m_axis_dbg_0.valid & m_axis_dbg_0.ready & ctrl_op;
 assign wr_sop      = rdma_wr_req.valid & rdma_wr_req.ready;
